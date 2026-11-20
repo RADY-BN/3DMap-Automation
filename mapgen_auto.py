@@ -1,0 +1,987 @@
+r"""
+mapgen_auto.py - OSM building -> finished 3D model, every program started and closed in turn.
+
+    python mapgen_auto.py --check                      are all programs and folders where they should be?
+    python mapgen_auto.py way/255378538                the Paderborn Dom, all steps
+    python mapgen_auto.py way/255378538 way/37971666   several buildings (ids from openstreetmap.org)
+    python mapgen_auto.py --list                       the buildings made so far and how far each one is
+    python nrw_building.py --find Rathaus              look up the id of a building by its name
+
+Windows Python, in the Automation folder. The steps (all buildings go through one step, then the next step
+starts, so every program is loaded once):
+
+  1 prepare   nrw_building.py: OSM outline + tags, the building cut out of the NRW 3D-Mesh (real size and place)
+              render_views.py (Blender): 4 corner pictures of that cut-out, one is chosen           no GPU model
+  2 qwen      ComfyUI is started, TRELLIS.2\qwen_views.py --redraw turns the chosen (blurry) picture into a sharp
+              one: shape and layout kept, detail drawn new; ComfyUI is closed. recolor.py (Blender) then gives it
+              the real colours of the rendered picture back.
+  3 trellis   WSL: TRELLIS.2\trellis_lod2.py --follow 0 --fit-axes makes the model from that ONE picture and puts
+              it onto the cut-out (size, turn, place, then length / width / height each on their own); WSL is
+              closed again. Buildings over 50 m are tried at "ultra" first (finer grid: windows), then "high".
+              snap_turn.py then turns the model about up so its walls run like the OSM outline's (the turn from
+              the cut-out can miss by 20-30 deg when the cut-out is messy); size and place stay.
+  4 lowpoly   Blender: TRELLIS.2\blender_lowpoly.py makes the light version (method vox_press since 2026-11-20:
+              voxel first, doors / windows rebuilt, flat walls; Abtsbrede 54: 74,883 -> 19,983 triangles)
+
+Result per building, in buildings\<name>\  (name = way_<id>_<OSM name>, or --as dom for one building):
+    <name>.glb             the model: metres, X east / Y up / -Z north, (0,0,0) = middle of the OSM outline on the
+                           ground - so it needs no turn and no scale, only the place from the json
+    <name>_lowpoly.glb     the light version (same frame)
+    <name>.json            OSM id and tags, where (0,0,0) is (UTM 32, lat/lon, height), size, what was used
+    work\                  cut-out, pictures (views\ = the 4 rendered, clean\ = Qwen's, photo\ = what TRELLIS
+                           gets), logs\, in-between files
+
+A run that stopped (or a step that failed) goes on where it was: run the same command again. What is there is
+skipped. ComfyUI and WSL are only closed if this script started them; a ComfyUI that was already open is asked to
+unload its models instead.
+
+Options
+    --steps prepare qwen    only these steps        --from trellis   this step and the ones after it
+    --redo qwen trellis     make these again even if their result is there (the steps after them too)
+    --view 220              take the picture from this side instead of the chosen one (a compass bearing of the
+                            camera as in the file names, or n e s w ne se sw nw; nearest of the 4 is taken);
+                            the 4 pictures are in work\views, views.json says why one was chosen. Qwen, TRELLIS
+                            and the low poly are then made again from that picture.
+    --as dom                short name for the files (one building)
+    --qwen clean            Qwen only cleans the picture and keeps the building as it is (default: redraw)
+    --qwen faithful         sharp like redraw, but Qwen invents nothing (no half-timbering, trims, balconies ...
+                            the scan does not show). To compare with redraw, make them in another folder:
+                            --root buildings_faithful (prepare runs again there, ~10 s per building)
+    --all                   every building in buildings\
+    --quality auto          TRELLIS preset: auto (ultra over 50 m, else high) / draft / game / high / ultra
+    --seed 42               another version from the same picture
+    --colours qwen          keep Qwen's colours (default: real = pulled back to the rendered picture's)
+    --qwen-args "..."       passed on to qwen_views.py, e.g. --qwen-args "--no-lightning --seed 7"
+    --trellis-args "..."    passed on to trellis_lod2.py, e.g. --trellis-args "--yaw 180"
+    --lowpoly-args "..."    passed on to blender_lowpoly.py, e.g. --lowpoly-args "--error 0.001"
+    --no-turn-snap          keep TRELLIS' own turn (no snap_turn.py; it can be run alone later, see its help)
+    --keep-open             do not close ComfyUI / WSL afterwards
+    --dry-run               only print what would be run
+Folders and programs are found by themselves (next to the Automation folder: TRELLIS.2, 3DMap,
+ImageGen\ComfyUI_windows_portable; Blender in Program Files); other places: --trellis-dir, --comfy-dir, --blender,
+--nrw-script, --wsl-distro, --conda-env, --comfy-url.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+BASE = HERE.parent
+STEPS = ["prepare", "qwen", "trellis", "lowpoly"]
+COMPASS = {"n": 0, "ne": 45, "e": 90, "se": 135, "s": 180, "sw": 225, "w": 270, "nw": 315}
+BIG = 50.0                       # metres: above this TRELLIS' 1024 grid is too coarse for windows -> "ultra" first
+WSL_NOISE = ("bash: cannot set terminal process group", "bash: no job control in this shell")
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def read_json(p, default=None):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(p, data):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".part")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def wsl_path(p):
+    p = str(Path(p).resolve())
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", p)
+    return f"/mnt/{m.group(1).lower()}/" + m.group(2).replace("\\", "/") if m else p.replace("\\", "/")
+
+
+def run(cmd, logfile, cwd=None, drop=(), dry=False, env=None):
+    """run a program, show its output live and keep it in logfile; returns the exit code"""
+    shown = cmd if isinstance(cmd, str) else subprocess.list2cmdline([str(c) for c in cmd])
+    if dry:
+        log(f"    would run: {shown}")
+        return 0
+    Path(logfile).parent.mkdir(parents=True, exist_ok=True)
+    e = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1", **(env or {}))
+    with open(logfile, "ab") as lf:
+        lf.write(f"\n===== {now()}  {shown}\n".encode("utf-8"))
+        try:
+            p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=e, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, bufsize=0)
+        except OSError as ex:
+            lf.write(f"could not start: {ex}\n".encode("utf-8"))
+            log(f"    could not start {cmd[0]}: {ex}")
+            return 127
+        buf = b""
+        while True:
+            chunk = p.stdout.read(1024)
+            if not chunk:
+                break
+            lf.write(chunk)
+            lf.flush()
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for ln in lines:
+                t = ln.decode("utf-8", "replace").rstrip("\r")
+                t = t.rsplit("\r", 1)[-1] if "\r" in t else t          # a progress line: only its last state
+                if t.strip() and not t.startswith(drop):
+                    print("    " + t, flush=True)
+        t = buf.decode("utf-8", "replace").rsplit("\r", 1)[-1].strip()
+        if t and not t.startswith(drop):
+            print("    " + t, flush=True)
+        return p.wait()
+
+
+# ----------------------------------------------------------------------------- where everything is
+
+def find_blender(given):
+    if given:
+        return Path(given)
+    if os.environ.get("BLENDER"):
+        return Path(os.environ["BLENDER"])
+    found = []
+    for root in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", "")):
+        for exe in glob.glob(os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")) if root else []:
+            ver = tuple(int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(exe))))
+            found.append((ver, exe))
+    if found:
+        return Path(max(found)[1])
+    w = shutil.which("blender")
+    return Path(w) if w else None
+
+
+class Setup:
+    def __init__(self, a):
+        self.trellis = Path(a.trellis_dir) if a.trellis_dir else BASE / "TRELLIS.2"
+        self.comfy = Path(a.comfy_dir) if a.comfy_dir else BASE / "ImageGen" / "ComfyUI_windows_portable"
+        self.nrw = Path(a.nrw_script) if a.nrw_script else next(
+            (p for p in (HERE / "nrw_mesh.py", BASE / "3DMap" / "nrw_mesh.py") if p.is_file()),
+            BASE / "3DMap" / "nrw_mesh.py")
+        self.blender = find_blender(a.blender)
+        self.root = Path(a.root) if a.root else HERE / "buildings"
+        self.comfy_url = a.comfy_url.rstrip("/")
+        self.wsl = a.wsl_exe
+        self.distro = a.wsl_distro
+        self.env = a.conda_env
+        self.dry = a.dry_run
+        self.keep_open = a.keep_open
+        self._numpy = None
+
+    def need(self, what):
+        """stop with a clear message if something a step needs is missing"""
+        checks = {
+            "nrw": (self.nrw.is_file(), f"nrw_mesh.py not found ({self.nrw}) - give it with --nrw-script"),
+            "blender": (bool(self.blender) and Path(self.blender).exists(),
+                        f"Blender not found ({self.blender}) - give blender.exe with --blender"),
+            "qwen": ((self.trellis / "qwen_views.py").is_file(), f"qwen_views.py not found in {self.trellis}"),
+            "trellis": ((self.trellis / "trellis_lod2.py").is_file(), f"trellis_lod2.py not found in {self.trellis}"),
+            "lowpoly": ((self.trellis / "blender_lowpoly.py").is_file() and (self.trellis / "remesh_compare.py").is_file(),
+                        f"blender_lowpoly.py / remesh_compare.py (its vox_press code) not found in {self.trellis}"),
+        }
+        ok, msg = checks[what]
+        if not ok:
+            raise StepError(msg)
+
+    def python_with_numpy(self):
+        """the Python that runs nrw_building.py: this one if it has numpy, else Blender's own"""
+        if self._numpy is None:
+            r = subprocess.run([sys.executable, "-c", "import numpy"], capture_output=True)
+            self._numpy = r.returncode == 0
+        return self._numpy
+
+
+class StepError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------- ComfyUI
+
+class Comfy:
+    def __init__(self, s):
+        self.s, self.proc, self.started, self.logfh = s, None, False, None
+
+    def alive(self, timeout=3):
+        try:
+            with urllib.request.urlopen(self.s.comfy_url + "/system_stats", timeout=timeout) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def command(self):
+        """how run_nvidia_gpu.bat starts ComfyUI, without the browser window"""
+        d = self.s.comfy
+        cmd = [r".\python_embeded\python.exe", "-s", r"ComfyUI\main.py", "--windows-standalone-build"]
+        bat = d / "run_nvidia_gpu.bat"
+        if bat.is_file():
+            for ln in bat.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "main.py" in ln and not ln.strip().lower().startswith(("rem", "::")):
+                    cmd = shlex.split(ln.strip(), posix=False)
+                    break
+        cmd[0] = str(d / cmd[0].replace("\\", os.sep).lstrip("." + os.sep)) if cmd[0].startswith(".") else cmd[0]
+        cmd = [c.replace("\\", os.sep) if c.lower().endswith("main.py") else c for c in cmd]
+        if "--disable-auto-launch" not in cmd:
+            cmd.append("--disable-auto-launch")
+        m = re.search(r":(\d+)$", self.s.comfy_url)
+        if m and m.group(1) != "8188" and "--port" not in cmd:
+            cmd += ["--port", m.group(1)]
+        return cmd
+
+    def start(self, logfile):
+        if self.s.dry:
+            log(f"    would start ComfyUI: {subprocess.list2cmdline(self.command())}  (in {self.s.comfy})")
+            return
+        if self.alive():
+            log("  ComfyUI is already open - using it (it stays open afterwards)")
+            return
+        if not self.s.comfy.is_dir():
+            raise StepError(f"ComfyUI folder not found ({self.s.comfy}) - give it with --comfy-dir, or start ComfyUI yourself")
+        cmd = self.command()
+        log(f"  starting ComfyUI ... (its output: {logfile})")
+        Path(logfile).parent.mkdir(parents=True, exist_ok=True)
+        self.logfh = open(logfile, "ab")
+        self.logfh.write(f"\n===== {now()}  {subprocess.list2cmdline(cmd)}\n".encode())
+        self.logfh.flush()
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            self.proc = subprocess.Popen(cmd, cwd=str(self.s.comfy), stdout=self.logfh, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, creationflags=flags)
+        except OSError as ex:
+            raise StepError(f"ComfyUI could not be started ({ex})")
+        self.started = True
+        t0 = time.time()
+        while not self.alive():
+            if self.proc.poll() is not None:
+                self.started = False
+                raise StepError(f"ComfyUI stopped while starting (exit code {self.proc.returncode}) - see {logfile}")
+            if time.time() - t0 > 600:
+                self.stop()
+                raise StepError(f"ComfyUI did not answer within 10 minutes - see {logfile}")
+            time.sleep(2)
+        log(f"  ComfyUI is up ({time.time() - t0:.0f} s)")
+
+    def stop(self):
+        if self.s.dry:
+            return
+        if self.started and self.proc and not self.s.keep_open:
+            log("  closing ComfyUI ...")
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], capture_output=True)
+            else:
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.started = False
+        elif self.alive():                                   # not ours (or --keep-open): at least free the GPU
+            try:
+                req = urllib.request.Request(self.s.comfy_url + "/free", method="POST",
+                                             data=json.dumps({"unload_models": True, "free_memory": True}).encode(),
+                                             headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=20).read()
+                log("  ComfyUI stays open; asked it to unload its models (frees the GPU for TRELLIS)")
+                time.sleep(3)
+            except Exception as ex:
+                log(f"  ComfyUI stays open and did not unload its models ({ex}) - close it if TRELLIS runs out of GPU memory")
+        if self.logfh:
+            self.logfh.close()
+            self.logfh = None
+
+
+# ----------------------------------------------------------------------------- WSL
+
+class Wsl:
+    def __init__(self, s):
+        self.s, self.was_running, self.distro = s, True, s.distro
+
+    def _text(self, args):
+        try:
+            raw = subprocess.run([self.s.wsl] + args, capture_output=True, timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return raw.decode("utf-16-le", "replace") if raw.count(b"\x00") > len(raw) // 4 else raw.decode("utf-8", "replace")
+
+    def look(self):
+        """which distro is used and whether it was running before this script touched it"""
+        rows = []
+        for ln in self._text(["-l", "-v"]).replace("\ufeff", "").splitlines()[1:]:
+            m = re.match(r"^\s*(\*?)\s*(\S+)\s+(\S+)\s+(\d)\s*$", ln)
+            if m:
+                rows.append((m.group(2), m.group(3), bool(m.group(1))))
+        if not rows:
+            return False
+        pick = next((r for r in rows if r[0] == self.distro), None) if self.distro else \
+            next((r for r in rows if r[2]), rows[0])
+        if pick is None:
+            raise StepError(f"WSL has no distro called {self.distro} (there are: {', '.join(r[0] for r in rows)})")
+        self.distro, self.was_running = pick[0], pick[1].lower() == "running"
+        return True
+
+    def command(self, bash):
+        return [self.s.wsl] + (["-d", self.distro] if self.distro else []) + ["-e", "bash", "-ic", bash]
+
+    def close(self):
+        if self.s.dry or self.s.keep_open or self.was_running or not self.distro:
+            return
+        log(f"  closing WSL ({self.distro}) ...")
+        subprocess.run([self.s.wsl, "--terminate", self.distro], capture_output=True)
+
+
+# ----------------------------------------------------------------------------- one building
+
+class Building:
+    def __init__(self, s, name):
+        self.s, self.name = s, name
+        self.dir = s.root / name
+        self.work = self.dir / "work"
+        self.logs = self.work / "logs"
+        self.guide = self.work / "guide" / f"{name}_guide.glb"
+        self.views = self.work / "views"
+        self.clean = self.work / "clean"
+        self.photos = self.work / "photo"
+        self.model = self.dir / f"{name}.glb"
+        self.lowpoly = self.dir / f"{name}_lowpoly.glb"
+        self.failed = None                                   # (step, message)
+
+    def info(self):
+        return read_json(self.work / "building.json", {})
+
+    def views_meta(self):
+        return read_json(self.views / "views.json")
+
+    def view(self):
+        """(bearing, rendered picture) of the view that is used, or None"""
+        m = self.views_meta()
+        if not m:
+            return None
+        v = next((v for v in m["views"] if v["bearing_deg"] == m["chosen"]), None)
+        return (v["bearing_deg"], self.views / v["file"]) if v and (self.views / v["file"]).is_file() else None
+
+    def clean_pic(self):
+        """Qwen's picture of the view that is used"""
+        v = self.view()
+        return self.clean / f"{self.name}_az{v[0]:03d}.png" if v else None
+
+    def photo(self):
+        """the picture TRELLIS gets: Qwen's, with the real colours"""
+        v = self.view()
+        return self.photos / f"{self.name}_az{v[0]:03d}.png" if v else None
+
+    def size(self):
+        """longest side or height of the real building in metres (0 if unknown)"""
+        i = self.info()
+        return max(float((i.get("outline") or {}).get("long_side_m") or 0), float((i.get("mesh") or {}).get("height_m") or 0))
+
+    def status(self):
+        return read_json(self.work / "status.json", {})
+
+    def mark(self, step, ok, seconds=None, note=None, **extra):
+        st = self.status()
+        st[step] = dict({"ok": ok, "when": now()}, **({"seconds": round(seconds)} if seconds is not None else {}),
+                        **({"note": note} if note else {}), **extra)
+        if not self.s.dry:
+            write_json(self.work / "status.json", st)
+
+    def done(self, step):
+        if step == "prepare":
+            return self.guide.is_file() and self.view() is not None
+        if step == "qwen":
+            p = self.photo()
+            return bool(p and p.is_file())
+        if step == "trellis":                                # there, and made from the picture that is used now
+            used, p = self.status().get("trellis", {}).get("picture"), self.photo()
+            return self.model.is_file() and (used is None or p is None or used == p.name)
+        return self.lowpoly.is_file()
+
+    def write_summary(self):
+        if self.s.dry or not self.dir.is_dir():
+            return
+        info, st, m = self.info(), self.status(), self.views_meta()
+        rel = lambda p: str(Path(p).relative_to(self.dir)).replace("\\", "/")
+        files = {k: rel(p) for k, p in (("model", self.model), ("lowpoly", self.lowpoly), ("guide", self.guide))
+                 if p.is_file()}
+        v, ph = self.view(), self.photo()
+        if v:
+            files["picture_rendered"] = rel(v[1])
+        cp = self.clean_pic()
+        if cp and cp.is_file():
+            files["picture_qwen"] = rel(cp)
+        if ph and ph.is_file():
+            files["picture_for_trellis"] = rel(ph)
+        out = {"name": self.name, "osm": info.get("osm"), "place": info.get("place"), "ground": info.get("ground"),
+               "nrw_mesh": info.get("mesh"), "osm_height_m": info.get("osm_height_m"),
+               "osm_part_heights_m": info.get("osm_part_heights_m"), "outline": info.get("outline"),
+               "front": info.get("front"),
+               "view": ({"bearing_deg": m["chosen"], "why": m.get("why"), "elev_deg": m.get("elev_deg")} if m else None),
+               "model": st.get("trellis", {}).get("result"), "files": files,
+               "steps": {k: {x: y for x, y in v2.items() if x != "result"} for k, v2 in st.items()},
+               "made_by": "mapgen_auto.py", "updated": now()}
+        write_json(self.dir / f"{self.name}.json", out)
+
+
+# ----------------------------------------------------------------------------- the steps
+
+def each(buildings, step, redo, work):
+    """run work(b) for every building that still needs this step; failures are kept, the others go on"""
+    for b in buildings:
+        if b.failed:
+            continue
+        if b.done(step) and step not in redo:
+            log(f"  {b.name}: {step} already done")
+            continue
+        t0 = time.time()
+        try:
+            note = work(b)
+            if not b.s.dry:
+                b.mark(step, True, time.time() - t0, **(note or {}))
+                log(f"  {b.name}: {step} done ({time.time() - t0:.0f} s)")
+        except StepError as ex:
+            b.failed = (step, str(ex))
+            b.mark(step, False, time.time() - t0, note=str(ex))
+            log(f"  {b.name}: {step} FAILED - {ex}")
+        b.write_summary()
+
+
+def todo(buildings, step, redo):
+    return [b for b in buildings if not b.failed and (step in redo or not b.done(step))]
+
+
+NUMBER = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+KIND = {"yes": "building", "house": "house", "detached": "detached house", "semidetached_house": "semi-detached house",
+        "terrace": "row of terraced houses", "apartments": "apartment building", "residential": "residential building",
+        "commercial": "commercial building", "retail": "shop building", "office": "office building",
+        "industrial": "industrial building", "civic": "public building", "public": "public building"}
+
+
+def what_it_is(tags):
+    """a few words for Qwen from the OSM tags, e.g. 'a two-storey detached house with a gabled roof'"""
+    kind = tags.get("building") or tags.get("building:part") or "yes"
+    noun = KIND.get(kind, kind.replace("_", " "))
+    words = []
+    try:
+        lv = int(float(tags.get("building:levels", "")))
+        if lv in NUMBER:
+            words.append(f"{NUMBER[lv]}-storey")
+    except ValueError:
+        pass
+    mat = tags.get("building:material", "")
+    if re.fullmatch(r"[a-z_]+", mat) and mat not in ("yes", "no"):
+        words.append(mat.replace("_", " "))
+    text = " ".join(words + [noun])
+    roof = tags.get("roof:shape", "")
+    if re.fullmatch(r"[a-z_\-]+", roof) and roof not in ("yes", "no"):
+        text += f" with a {roof.replace('_', ' ')} roof"
+    return ("an " if text[0] in "aeiou" else "a ") + text
+
+
+def nearest_view(meta, want):
+    return min(meta["views"], key=lambda v: abs((v["bearing_deg"] - want + 180) % 360 - 180))
+
+
+def step_prepare(s, targets, a, redo):
+    """targets: OSM ids / names -> Building objects (made here, since the name comes from OSM)"""
+    index = read_json(s.root / "index.json", {})
+    out = []
+    for t in targets:
+        m = re.match(r"\s*(?:https?://\S*?/)?(way|relation|w|r)[/ _]?(\d+)", t, re.I)
+        key = f"{'way' if m.group(1)[0].lower() == 'w' else 'relation'}/{m.group(2)}" if m else None
+        name = a.alias if (a.alias and len(targets) == 1) else index.get(key) if key else None
+        if key is None:                                      # a name from an earlier run
+            hit = [k for k, v in index.items() if v == t]
+            if not hit:
+                log(f"  {t}: not an OSM id (way/<id>) and no building of that name in {s.root}")
+                continue
+            key, name = hit[0], t
+        b = Building(s, name) if name else None
+        log(f"\n----- {key}" + (f"  ({name})" if name else ""))
+        t0 = time.time()
+        try:
+            if not (b and b.guide.is_file() and (b.work / "building.json").is_file()) or "prepare" in redo:
+                s.need("nrw")
+                script = [str(HERE / "nrw_building.py")]
+                args = [key, "--root", str(s.root), "--nrw-script", str(s.nrw)] + \
+                       (["--as", a.alias] if a.alias and len(targets) == 1 else []) + \
+                       (["--overwrite"] if "prepare" in redo else []) + shlex.split(a.prepare_args or "")
+                if s.python_with_numpy():
+                    cmd = [sys.executable, "-B"] + script + args
+                else:
+                    s.need("blender")
+                    cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P"] + script + ["--"] + args
+                tmp_log = s.root / "_logs" / f"prepare_{key.replace('/', '_')}.log"
+                if run(cmd, tmp_log, dry=s.dry):
+                    raise StepError(f"the cut-out failed - see {tmp_log}")
+                if s.dry:
+                    continue
+                name = read_json(s.root / "index.json", {}).get(key)
+                if not name:
+                    raise StepError("nrw_building.py did not report a name")
+                b = Building(s, name)
+            info = b.info()
+            if b.view() is None or "prepare" in redo:
+                s.need("blender")
+                cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "render_views.py",
+                       "--", b.guide, "--out", b.views, "--name", b.name,
+                       "--bearings"] + [str(v) for v in info.get("views_deg", [45, 135, 225, 315])]
+                if info.get("views_neighbour_wall"):
+                    cmd += ["--neighbour-wall"] + [str(v) for v in info["views_neighbour_wall"]]
+                if info.get("front", {}).get("bearing_deg") is not None:
+                    cmd += ["--front", str(info["front"]["bearing_deg"])]
+                cmd += shlex.split(a.render_args or "")
+                if run(cmd, b.logs / "render.log", dry=s.dry, drop=("Fra:", "Saved:", " Time:", "Blender ", "Read ")):
+                    raise StepError(f"the pictures could not be rendered - see {b.logs / 'render.log'}")
+                if b.view() is None:
+                    raise StepError(f"Blender ran but made no pictures - see {b.logs / 'render.log'}")
+                b.mark("prepare", True, time.time() - t0)
+            else:
+                log("  cut-out and pictures already there")
+            if a.view is not None:                           # the user's choice of side
+                meta = b.views_meta()
+                v = nearest_view(meta, a.view)
+                if meta["chosen"] != v["bearing_deg"]:
+                    meta.update(chosen=v["bearing_deg"], why=f"given with --view {a.view_text}")
+                    write_json(b.views / "views.json", meta)
+            meta = b.views_meta()
+            log(f"  picture used: {b.view()[1].name}  ({meta.get('why')})")
+        except StepError as ex:
+            log(f"  {key}: prepare FAILED - {ex}")
+            if b:
+                b.failed = ("prepare", str(ex))
+                b.mark("prepare", False, time.time() - t0, note=str(ex))
+            else:
+                out.append(FailedTarget(key, str(ex)))
+                continue
+        b.write_summary()
+        out.append(b)
+    return out
+
+
+class FailedTarget:
+    """a target that never got a folder (OSM / mesh step failed)"""
+    def __init__(self, key, msg):
+        self.name, self.failed = key, ("prepare", msg)
+
+    def write_summary(self):
+        pass
+
+    def done(self, step):
+        return False
+
+    def status(self):
+        return {}
+
+
+def step_qwen(s, buildings, a, redo):
+    need = todo(buildings, "qwen", redo)
+    if not need:
+        return log("  nothing to do")
+    s.need("qwen")
+    comfy = Comfy(s)
+    draw = [b for b in need if "qwen" in redo or not b.clean_pic().is_file()]   # the others only need their colours
+    try:
+        if draw:
+            comfy.start(s.root / "_logs" / "comfyui.log")
+
+        def work(b):
+            bearing, pic = b.view()
+            extra = shlex.split(a.qwen_args or "")
+            cmd = [sys.executable, "-B", s.trellis / "qwen_views.py", pic, "--name", b.name, "--out", b.clean,
+                   "--comfy", s.comfy_url] + (["--overwrite"] if "qwen" in redo else [])
+            if a.qwen_mode in ("redraw", "faithful"):
+                cmd.append("--redraw")
+            if a.qwen_mode == "faithful":
+                cmd.append("--faithful")
+            if "--hint" not in extra:
+                cmd += ["--hint", what_it_is((b.info().get("osm") or {}).get("tags", {}))]
+            cmd += extra
+            if b in draw:
+                log(f"  {b.name}: Qwen {dict(redraw='redraws', faithful='redraws (faithful)').get(a.qwen_mode, 'cleans')} "
+                    f"{pic.name}")
+                code = run(cmd, b.logs / "qwen.log", dry=s.dry, drop=("next, in WSL", "check that every building",
+                                                                       "look at the views in"))
+                if not s.dry and (code or not b.clean_pic().is_file()):
+                    raise StepError(f"Qwen made no picture - see {b.logs / 'qwen.log'}")
+            note = {"picture": b.photo().name, "mode": a.qwen_mode, "colours": a.colours}
+            if a.colours == "real":
+                try:
+                    s.need("blender")
+                    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "recolor.py",
+                                "--", pic, b.clean_pic(), b.photo()], b.logs / "recolor.log", dry=s.dry,
+                               drop=("Blender ", "Read ", "Fra:", "Saved:"))
+                    if not s.dry and (code or not b.photo().is_file()):
+                        raise StepError(f"see {b.logs / 'recolor.log'}")
+                except StepError as ex:                      # not worth losing the building for
+                    log(f"  {b.name}: real colours not applied ({ex}) - Qwen's colours are used")
+                    note["colours"] = "qwen (recolor failed)"
+            if s.dry:
+                return
+            if note["colours"] != "real":
+                b.photos.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(b.clean_pic(), b.photo())
+            return note
+        each(need, "qwen", redo, work)
+    except StepError as ex:
+        log(f"  qwen step FAILED - {ex}")
+        for b in need:
+            if not b.failed and not b.done("qwen"):
+                b.failed = ("qwen", str(ex))
+                b.mark("qwen", False, note=str(ex))
+    finally:
+        if draw:
+            comfy.stop()
+
+
+def step_trellis(s, buildings, a, redo):
+    need = todo(buildings, "trellis", redo)
+    if not need:
+        return log("  nothing to do")
+    s.need("trellis")
+    wsl = Wsl(s)
+    if not s.dry and not wsl.look():
+        log(f"  note: '{s.wsl} -l -v' gave no list - trying anyway")
+    try:
+        def work(b):
+            photo = b.photo()
+            tdir = b.work / "trellis"
+            # generated inside WSL's own disk (saving the big in-between mesh onto C: has failed before), then copied
+            src = '"$HOME"/.cache/mapgen_auto/' + shlex.quote(b.name)
+            dst = shlex.quote(wsl_path(tdir))
+            tries = [a.quality] if a.quality != "auto" else (["ultra", "high"] if b.size() > BIG else ["high"])
+            code, res, used = 0, [], None
+            for i, q in enumerate(tries):
+                last = i == len(tries) - 1
+                if not s.dry:
+                    for old in tdir.glob(f"{b.name}_trellis_f000_*_s{a.seed}.*"):
+                        old.unlink()
+                py = " ".join(["python", "-B", "trellis_lod2.py", shlex.quote(wsl_path(b.guide)), shlex.quote(wsl_path(photo)),
+                               "--follow", "0", "--fit-axes", "--name", shlex.quote(b.name), "--out", src,
+                               "-q", q, "--seeds", str(a.seed), "--overwrite"]
+                              + ([] if last else ["--no-fallback"]) + shlex.split(a.trellis_args or ""))
+                bash = " && ".join(["export PYTHONUNBUFFERED=1", f"conda activate {shlex.quote(s.env)}",
+                                    f"cd {shlex.quote(wsl_path(s.trellis))}", f"mkdir -p {src} {dst}",
+                                    f"{{ {py}; rc=$?; cp -f {src}/{shlex.quote(b.name)}_trellis_* {src}/errors.log {dst}/ "
+                                    f"2>/dev/null; exit $rc; }}"])
+                log(f"  {b.name}: TRELLIS.2 ({q}) from {photo.name}"
+                    + ("" if last else f"  - {b.size():.0f} m building: finer grid first, '{tries[i + 1]}' if the GPU can't"))
+                code = run(wsl.command(bash), b.logs / "trellis.log", dry=s.dry, drop=WSL_NOISE)
+                if s.dry:
+                    continue
+                res = sorted(tdir.glob(f"{b.name}_trellis_f000_*_s{a.seed}.glb"), key=lambda p: p.stat().st_mtime)
+                if res and not code:
+                    used = q
+                    break
+                if not last:
+                    log(f"  {b.name}: '{q}' did not work here - going on with '{tries[i + 1]}'")
+            if s.dry:
+                return
+            if code or not res:
+                raise StepError(f"TRELLIS made no model (exit code {code}) - see {b.logs / 'trellis.log'}"
+                                + (f" and {tdir / 'errors.log'}" if (tdir / "errors.log").is_file() else ""))
+            meta = read_json(res[-1].with_suffix(".json"), {})
+            os.replace(res[-1], b.model)
+            if b.lowpoly.is_file():                          # belongs to the model that was just replaced
+                os.replace(b.lowpoly, b.work / (b.lowpoly.name + ".old"))
+            fit = meta.get("fit", {})
+            notes = []
+            if fit.get("used") is False:
+                notes.append("the fit onto the cut-out was rejected: check size and place")
+            text = (b.logs / "trellis.log").read_text(encoding="utf-8", errors="replace").rsplit("=====", 1)[-1]
+            notes += [ln.strip() for ln in text.splitlines() if "NOTE:" in ln][:2]
+            snap = turn_snap(s, b, a)
+            if snap:
+                meta["turn_snap"] = {k: snap[k] for k in ("turned_deg", "ref", "model_walls_deg", "ref_walls_deg",
+                                                          "note", "when") if k in snap}
+                meta["turn_snap"]["total_deg"] = snap.get("turned_deg", 0.0)
+                if snap.get("turned_deg"):
+                    notes.append(f"turned {snap['turned_deg']:+.1f} deg to the OSM walls")
+            return {"result": meta, "picture": photo.name, "quality": used,
+                    **({"note": "; ".join(notes)} if notes else {})}
+        each(need, "trellis", redo, work)
+    finally:
+        wsl.close()
+
+
+def turn_snap(s, b, a):
+    """snap_turn.py on a new model: turn it about up so its walls run like the OSM outline's. Returns its result
+    (dict) or None. A failure here never stops the building: the model just keeps TRELLIS' own turn."""
+    if a.no_turn_snap or not (HERE / "snap_turn.py").is_file():
+        if not a.no_turn_snap:
+            log(f"  {b.name}: snap_turn.py not found in {HERE} - turn not checked")
+        return None
+    rep = b.work / "turn_snap.json"
+    rep.unlink(missing_ok=True)
+    args = [b.name, "--buildings", str(s.root), "--model-only", "--report", str(rep)]
+    if s.python_with_numpy():
+        cmd = [sys.executable, "-B", str(HERE / "snap_turn.py")] + args
+    elif s.blender and Path(s.blender).exists():
+        cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "snap_turn.py", "--"] + args
+    else:
+        log(f"  {b.name}: no Python with numpy and no Blender - turn not checked")
+        return None
+    if run(cmd, b.logs / "turn_snap.log"):
+        log(f"  {b.name}: turning to the OSM walls failed - see {b.logs / 'turn_snap.log'}; kept TRELLIS' turn")
+        return None
+    r = read_json(rep, {}).get(b.name)
+    if not r or not r.get("ok"):
+        return None
+    return r
+
+
+def step_lowpoly(s, buildings, a, redo):
+    need = todo(buildings, "lowpoly", redo)
+    if not need:
+        return log("  nothing to do")
+    s.need("lowpoly")
+    s.need("blender")
+
+    def work(b):
+        if not b.model.is_file() and not s.dry:
+            raise StepError("no model to reduce")
+        ldir = b.work / "lowpoly"
+        cmd = [s.blender, "-b", "--python-exit-code", "1", "-P", s.trellis / "blender_lowpoly.py", "--", b.model,
+               "--out", ldir, "--overwrite"] + shlex.split(a.lowpoly_args or "")
+        log(f"  {b.name}: low poly in Blender")
+        code = run(cmd, b.logs / "lowpoly.log", dry=s.dry, drop=("Fra:", "Saved:", " Time:", "Read "))
+        if s.dry:
+            return
+        res = ldir / b.model.name
+        if code or not res.is_file():
+            raise StepError(f"Blender made no low poly (exit code {code}) - see {b.logs / 'lowpoly.log'}")
+        os.replace(res, b.lowpoly)
+    each(need, "lowpoly", redo, work)
+
+
+# ----------------------------------------------------------------------------- check / list / report
+
+def check(s):
+    ok = True
+
+    def line(good, what, detail):
+        nonlocal ok
+        ok = ok and (good or good is None)
+        log(f"  [{'ok' if good else '--' if good is None else 'MISSING'}] {what}: {detail}")
+    log(f"Automation folder: {HERE}\nbuildings go to:   {s.root}\n")
+    line(s.nrw.is_file(), "nrw_mesh.py", s.nrw)
+    line((HERE / "nrw_building.py").is_file() and (HERE / "render_views.py").is_file(), "nrw_building.py, render_views.py", HERE)
+    line(True if (HERE / "snap_turn.py").is_file() else None, "snap_turn.py (turn to the OSM walls)",
+         HERE / "snap_turn.py" if (HERE / "snap_turn.py").is_file() else "not there - models keep TRELLIS' turn")
+    npok = s.python_with_numpy()
+    line(True if npok else None, "numpy in this Python", "yes" if npok else "no - nrw_building.py will run in Blender's Python instead")
+    bl = s.blender and Path(s.blender).exists()
+    ver = ""
+    if bl:
+        try:
+            ver = subprocess.run([str(s.blender), "--version"], capture_output=True, text=True, timeout=60).stdout.splitlines()[0]
+        except Exception as ex:
+            ver = f"(did not start: {ex})"
+    line(bool(bl), "Blender", f"{s.blender}  {ver}")
+    for f in ("qwen_views.py", "trellis_lod2.py", "trellis2_batch.py", "blender_lowpoly.py", "remesh_compare.py"):
+        line((s.trellis / f).is_file(), f, s.trellis)
+    c = Comfy(s)
+    line(s.comfy.is_dir() or c.alive(), "ComfyUI", f"{s.comfy}" + ("  (open right now)" if c.alive() else ""))
+    if s.comfy.is_dir():
+        log(f"        started with: {subprocess.list2cmdline(c.command())}")
+    w = Wsl(s)
+    try:
+        listed = w.look()
+    except StepError as ex:
+        listed = False
+        log(f"        {ex}")
+    line(listed, "WSL", f"distro {w.distro} ({'running' if w.was_running else 'stopped'})" if listed else f"'{s.wsl} -l -v' gave no list")
+    if listed:
+        r = subprocess.run(w.command(f"conda activate {shlex.quote(s.env)} && python -c 'import torch; "
+                                     f"print(11111, torch.__version__, torch.cuda.is_available())'"),
+                           capture_output=True, timeout=300, stdin=subprocess.DEVNULL)
+        txt = [ln.split() for ln in r.stdout.decode("utf-8", "replace").splitlines() if ln.startswith("11111")]
+        err = [ln for ln in r.stderr.decode("utf-8", "replace").splitlines() if ln.strip() and not ln.startswith(WSL_NOISE)]
+        line(bool(txt) and txt[0][-1] == "True", f"conda env {s.env} in WSL",
+             f"torch {txt[0][1]}, GPU {'usable' if txt[0][-1] == 'True' else 'NOT usable'}" if txt else
+             (err[-1] if err else "no answer"))
+        w.close()
+    log("\nall there." if ok else "\nsomething is missing (see above).")
+    return 0 if ok else 1
+
+
+def show_list(s):
+    index = read_json(s.root / "index.json", {})
+    if not index:
+        return log(f"no buildings yet in {s.root}")
+    log(f"{len(index)} building(s) in {s.root}:")
+    for key, name in sorted(index.items(), key=lambda kv: kv[1]):
+        b = Building(s, name)
+        st = b.status()
+        marks = " ".join(f"{step}:{'yes' if b.done(step) else 'FAILED' if st.get(step, {}).get('ok') is False else '-'}"
+                         for step in STEPS)
+        log(f"  {name:<44} {key:<20} {marks}")
+
+
+def report(buildings, steps):
+    log("\n" + "=" * 100)
+    log(f"{'building':<44} " + " ".join(f"{s_:<9}" for s_ in STEPS))
+    bad = 0
+    for b in buildings:
+        cells = []
+        for step in STEPS:
+            if b.failed and b.failed[0] == step:
+                cells.append("FAILED")
+            elif b.done(step):
+                cells.append("yes")
+            else:
+                cells.append("-")
+        log(f"{b.name:<44} " + " ".join(f"{c:<9}" for c in cells))
+        if b.failed:
+            bad += 1
+            log(f"    {b.failed[0]}: {b.failed[1]}")
+        for step, v in b.status().items():
+            if v.get("ok") and v.get("note"):
+                log(f"    {step}: {v['note']}")
+        if isinstance(b, Building) and b.model.is_file():
+            r = b.status().get("trellis", {}).get("result", {})
+            sz, gs = r.get("size_m"), r.get("lod2_size_m")
+            if sz and gs:
+                ax = (r.get("fit") or {}).get("axes") or {}
+                log(f"    model {sz['x']} x {sz['z']} m, {sz['height']} m high  (cut-out of the NRW mesh: {gs['x']} x "
+                    f"{gs['z']} m, {gs['height']} m)" + (f"; proportions set right: length x{ax['length']:.2f}, "
+                    f"width x{ax['width']:.2f}, height x{ax['height']:.2f}" if ax.get("used") else ""))
+            log(f"    -> {b.model}" + (f"\n    -> {b.lowpoly}" if b.lowpoly.is_file() else ""))
+    return bad
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except AttributeError:
+        pass
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("targets", nargs="*", help="way/<id> relation/<id> (openstreetmap.org), or names of buildings already made")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--all", action="store_true", help="every building in the buildings folder")
+    ap.add_argument("--as", dest="alias", help="short name for the files (one building)")
+    ap.add_argument("--steps", nargs="+", choices=STEPS)
+    ap.add_argument("--from", dest="from_step", choices=STEPS)
+    ap.add_argument("--redo", nargs="+", choices=STEPS, default=[])
+    ap.add_argument("--view", help="camera side: a compass bearing or n e s w ne se sw nw")
+    ap.add_argument("--qwen", dest="qwen_mode", choices=["redraw", "faithful", "clean"], default="redraw")
+    ap.add_argument("--quality", default="auto", choices=["auto", "draft", "game", "high", "ultra"])
+    ap.add_argument("--colours", choices=["real", "qwen"], default="real")
+    ap.add_argument("--seed", type=int, default=42)
+    for k in ("prepare", "render", "qwen", "trellis", "lowpoly"):
+        ap.add_argument(f"--{k}-args", help=argparse.SUPPRESS if k in ("prepare", "render") else f"extra options for the {k} script")
+    ap.add_argument("--no-turn-snap", action="store_true", help="keep TRELLIS' own turn (no snap_turn.py)")
+    ap.add_argument("--keep-open", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--root", help="folder of the buildings (default: buildings next to this script)")
+    ap.add_argument("--trellis-dir")
+    ap.add_argument("--comfy-dir")
+    ap.add_argument("--comfy-url", default="http://127.0.0.1:8188")
+    ap.add_argument("--blender")
+    ap.add_argument("--nrw-script")
+    ap.add_argument("--wsl-distro")
+    ap.add_argument("--wsl-exe", default="wsl.exe", help=argparse.SUPPRESS)
+    ap.add_argument("--conda-env", default="trellis2")
+    argv, i = [], 1
+    while i < len(sys.argv):                                 # --qwen-args "--seed 7": the value may start with --
+        if re.fullmatch(r"--\w+-args", sys.argv[i]) and i + 1 < len(sys.argv):
+            argv.append(f"{sys.argv[i]}={sys.argv[i + 1]}")
+            i += 2
+        else:
+            argv.append(sys.argv[i])
+            i += 1
+    a = ap.parse_args(argv)
+    s = Setup(a)
+    if a.check:
+        return check(s)
+    if a.list:
+        return show_list(s)
+
+    a.view_text = a.view
+    if a.view is not None:
+        v = a.view.strip().lower()
+        if v in COMPASS:
+            a.view = float(COMPASS[v])
+        else:
+            try:
+                a.view = float(v) % 360
+            except ValueError:
+                ap.error("--view: a number (compass bearing) or one of " + " ".join(COMPASS))
+    targets = list(a.targets)
+    if a.all:
+        targets += [n for n in read_json(s.root / "index.json", {}).values() if n not in targets]
+    if not targets:
+        ap.error("give at least one building (way/<id>), or --all, --list, --check")
+    if a.alias and len(targets) != 1:
+        ap.error("--as works with exactly one building")
+    if a.alias:
+        a.alias = re.sub(r"[^A-Za-z0-9_\-]+", "_", a.alias).strip("_-")
+    steps = a.steps or (STEPS[STEPS.index(a.from_step):] if a.from_step else STEPS)
+    redo = set()
+    for r in a.redo:                                         # a step made again -> the later ones too
+        redo |= set(STEPS[STEPS.index(r):])
+    t_all = time.time()
+    s.root.mkdir(parents=True, exist_ok=True)
+
+    log(f"===== step 1/4: prepare (OSM, NRW mesh, pictures)   {now()}")
+    if "prepare" in steps:
+        buildings = step_prepare(s, targets, a, redo)
+    else:
+        index = read_json(s.root / "index.json", {})
+        buildings = []
+        for t in targets:
+            m = re.match(r"\s*(?:https?://\S*?/)?(way|relation|w|r)[/ _]?(\d+)", t, re.I)
+            name = index.get(f"{'way' if m.group(1)[0].lower() == 'w' else 'relation'}/{m.group(2)}") if m else \
+                (t if t in index.values() else None)
+            if name:
+                buildings.append(Building(s, name))
+            else:
+                log(f"  {t}: not prepared yet (run without --steps / --from first)")
+        log(f"  skipped; {len(buildings)} building(s) from earlier runs")
+    real = [b for b in buildings if isinstance(b, Building)]
+    for b in real:
+        if not b.failed and not b.done("prepare") and not s.dry:
+            b.failed = ("prepare", "no cut-out / picture yet")
+    table = (("qwen", "step 2/4: qwen (ComfyUI cleans the picture)", step_qwen),
+             ("trellis", "step 3/4: trellis (WSL, one picture -> model, placed on the cut-out)", step_trellis),
+             ("lowpoly", "step 4/4: lowpoly (Blender)", step_lowpoly))
+    try:
+        for step, title, fn in table:
+            log(f"\n===== {title}   {now()}")
+            if step not in steps:
+                log("  skipped")
+                continue
+            try:
+                fn(s, real, a, redo)
+            except StepError as ex:                          # a missing program: nobody can do this step
+                log(f"  {step} step FAILED - {ex}")
+                for b in todo(real, step, redo):
+                    b.failed = (step, str(ex))
+    except KeyboardInterrupt:
+        log("\nstopped by you - run the same command again to go on.")
+    for b in real:
+        b.write_summary()
+    if s.dry:
+        return 0
+    bad = report(buildings, steps)
+    log(f"\n{len(buildings) - bad} of {len(buildings)} building(s) without a failed step, {(time.time() - t_all) / 60:.1f} min. "
+        f"Run the same command again to go on with what is missing.")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

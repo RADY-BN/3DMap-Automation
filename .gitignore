@@ -1,0 +1,10 @@
+# Automation: only the Python scripts are tracked.
+# Everything is ignored first, then folders are opened again (so git can look inside them) and *.py is kept.
+*
+!*/
+!*.py
+!.gitignore
+
+# never: compiled Python, and the generated buildings (models, pictures, logs, caches)
+__pycache__/
+buildings/
