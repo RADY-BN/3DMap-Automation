@@ -8,6 +8,9 @@ Blender. Step 1b of mapgen_auto.py; by hand:
            buildings\<name>\work\views\views.json             the cameras, what each picture shows, the one chosen
 
 Only the cut-out building is in the scene, so nothing stands in front of it and nothing else is in the picture.
+Walls it shares with a neighbour (row houses; "shared_walls" in work\building.json, written by nrw_building.py) are
+closed with a plain wall in the building's own wall colour (the mesh has no wall there): the picture then shows a
+house with a blank side, as a row house is, instead of its open inside. Those sides then count as closed below.
 Camera: at compass bearing B from the building (0 = it stands north of it and looks south, 90 = east), --elev
 degrees above the horizon, looking at the building, which fills --fill of the picture; white background; the
 mesh's own colours without any lighting (its texture already has the sun of the flight day).
@@ -36,6 +39,8 @@ import numpy as np
 from mathutils import Matrix
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rowgeom                                                        # noqa: E402  (next to this script)
 OPEN_MAX = 0.08                  # a view showing more inside than this share of the building is not used
 WALL_MAX = 0.15                  # ... or with more than this share of its walls standing against a neighbour
 
@@ -59,6 +64,8 @@ def parse():
     p.add_argument("--size", type=int, default=1600, help="picture size in pixels (square)")
     p.add_argument("--fill", type=float, default=0.86, help="share of the picture the building fills")
     p.add_argument("--samples", type=int, default=24)
+    p.add_argument("--info", help="building.json with shared_walls (default: ..\\building.json next to the glb's folder)")
+    p.add_argument("--no-caps", action="store_true", help="leave walls shared with a neighbour open")
     return p.parse_args(argv)
 
 
@@ -73,6 +80,100 @@ def write_png(path, rgb):
         fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
                  + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
     os.replace(path + ".part", path)
+
+
+def srgb_to_linear(c):
+    c = np.asarray(c, float)
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def wall_colour(meshes):
+    """median colour (sRGB 0-1) of the texture on the cut-out's walls (faces standing upright)"""
+    cache, cols = {}, []
+    for o in meshes:
+        me = o.data
+        if not me.uv_layers or not me.materials:
+            continue
+        R = np.array(o.matrix_world)[:3, :3]
+        nrm = np.empty(len(me.polygons) * 3)
+        me.polygons.foreach_get("normal", nrm)
+        nrm = nrm.reshape(-1, 3) @ R.T
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        area = np.empty(len(me.polygons))
+        me.polygons.foreach_get("area", area)
+        mi = np.empty(len(me.polygons), np.int64)
+        me.polygons.foreach_get("material_index", mi)
+        ls = np.empty(len(me.polygons), np.int64)
+        me.polygons.foreach_get("loop_start", ls)
+        uv = np.empty(len(me.loops) * 2)
+        me.uv_layers.active.data.foreach_get("uv", uv)
+        uv = uv.reshape(-1, 2)
+        for k, mat in enumerate(me.materials):
+            img = None
+            if mat and mat.node_tree:
+                img = next((n.image for n in mat.node_tree.nodes if n.type == "TEX_IMAGE" and n.image), None)
+            if img is None or img.size[0] == 0:
+                continue
+            if img.name not in cache:
+                px = np.empty(img.size[0] * img.size[1] * 4, np.float32)
+                img.pixels.foreach_get(px)
+                cache[img.name] = px.reshape(img.size[1], img.size[0], 4)
+            px = cache[img.name]
+            sel = (mi == k) & (np.abs(nrm[:, 2]) < 0.35) & (area > 0.05)
+            if not sel.any():
+                continue
+            u = np.clip((uv[ls[sel], 0] % 1.0) * px.shape[1], 0, px.shape[1] - 1).astype(int)
+            v = np.clip((uv[ls[sel], 1] % 1.0) * px.shape[0], 0, px.shape[0] - 1).astype(int)
+            w = np.minimum(np.round(area[sel] / 0.05).astype(int), 50)
+            cols.append(np.repeat(px[v, u, :3], w, axis=0))
+    if not cols:
+        return np.array([0.8, 0.8, 0.78])
+    c = np.concatenate(cols)
+    lum = c @ np.array([0.2126, 0.7152, 0.0722])
+    return np.median(c[lum >= np.percentile(lum, 40)], axis=0)       # windows / shadows are the dark part
+
+
+
+def add_caps(meshes, walls, colour):
+    """plain walls on the shared walls, made from the cut-out's own end there (rowgeom.cap)"""
+    Vs, Ts, base = [], [], 0
+    for o in meshes:
+        me = o.data
+        me.calc_loop_triangles()
+        v = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", v)
+        m = np.array(o.matrix_world)
+        Vs.append(v.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3])
+        t = np.empty(len(me.loop_triangles) * 3, np.int64)
+        me.loop_triangles.foreach_get("vertices", t)
+        Ts.append(t.reshape(-1, 3) + base)
+        base += len(me.vertices)
+    V, T = np.concatenate(Vs), np.concatenate(Ts)
+    mat = bpy.data.materials.new("shared_wall")
+    nt = mat.node_tree if mat.node_tree else None
+    if nt is None:
+        mat.use_nodes = True
+        nt = mat.node_tree
+    nt.nodes.clear()
+    em, out = nt.nodes.new("ShaderNodeEmission"), nt.nodes.new("ShaderNodeOutputMaterial")
+    em.inputs["Color"].default_value = list(srgb_to_linear(colour)) + [1.0]
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    made = []
+    for i, w in enumerate(walls):
+        hs = (w.get("heights") or {})
+        top = rowgeom.height_along([None if v is None else v + 0.3 for v in hs.get("neighbour_top_m") or []],
+                                   hs.get("bin_m", 1.0))
+        c = rowgeom.cap(V, T, w, ext=1.0, depth=1.0, cell=0.05, upto=top)      # up to the neighbour's height
+        if c is None:
+            continue
+        cv, ct = c
+        me = bpy.data.meshes.new(f"shared_wall_{i}")
+        me.from_pydata(cv.tolist(), [], ct.tolist())
+        me.materials.append(mat)
+        ob = bpy.data.objects.new(f"shared_wall_{i}", me)
+        bpy.context.scene.collection.objects.link(ob)
+        made.append(ob)
+    return made
 
 
 def angdiff(a, b):
@@ -93,8 +194,22 @@ def main():
     if not meshes:
         sys.exit(f"no mesh in {glb}")
 
+    info_path = a.info or os.path.join(os.path.dirname(os.path.dirname(glb)), "building.json")
+    walls = []
+    if not a.no_caps and os.path.isfile(info_path):
+        with open(info_path, encoding="utf-8") as fh:
+            walls = json.load(fh).get("shared_walls") or []
+    caps = []
+    if walls:
+        col = wall_colour(meshes)
+        caps = add_caps(meshes, walls, col)
+        log(f"  {len(caps)} of {len(walls)} shared wall(s) closed with a plain wall, colour "
+            f"{' '.join(f'{c:.2f}' for c in col)} (the cut-out's walls, windows left out)")
+
     # the texture as it is: no light, no shading
     for mat in bpy.data.materials:
+        if mat.name.startswith("shared_wall"):
+            continue
         nt = mat.node_tree
         if nt is None:
             continue
@@ -110,7 +225,7 @@ def main():
         nt.links.new(em.outputs["Emission"], o.inputs["Surface"])
 
     pts = []
-    for o in meshes:
+    for o in meshes + caps:
         v = np.empty(len(o.data.vertices) * 3, np.float32)
         o.data.vertices.foreach_get("co", v)
         m = np.array(o.matrix_world)
@@ -213,6 +328,8 @@ def main():
                 "sharpness": round(float((gx.sum() + gy.sum()) / n), 4), "open_side": round(open_side, 3),
                 "distance_m": round(float(dist), 1)}
         view["neighbour_wall"] = a.neighbour_wall[bi] if a.neighbour_wall and bi < len(a.neighbour_wall) else 0.0
+        if caps:                                             # those sides are closed now (a plain wall)
+            view["neighbour_wall_capped"], view["neighbour_wall"] = view["neighbour_wall"], 0.0
         bad = view["neighbour_wall"] > WALL_MAX or open_side > OPEN_MAX
         if a.front is not None:
             view["front_seen_at_deg"] = round(angdiff(b, a.front), 0)

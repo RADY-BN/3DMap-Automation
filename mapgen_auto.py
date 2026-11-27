@@ -20,8 +20,17 @@ starts, so every program is loaded once):
               closed again. Buildings over 50 m are tried at "ultra" first (finer grid: windows), then "high".
               snap_turn.py then turns the model about up so its walls run like the OSM outline's (the turn from
               the cut-out can miss by 20-30 deg when the cut-out is messy); size and place stay.
-  4 lowpoly   Blender: TRELLIS.2\blender_lowpoly.py makes the light version (method vox_press since 2026-11-20:
-              voxel first, doors / windows rebuilt, flat walls; Abtsbrede 54: 74,883 -> 19,983 triangles)
+  4 join      row_join.py (Blender): a building that shares a wall with a neighbour (row houses: the OSM outlines
+              touch; nrw_building.py lists them, cuts the NRW cut-out there and render_views.py closes that side
+              in the pictures) is put onto its OSM outline (and, with --join-args "--types <row>", made from one
+              of the row's house types and recoloured); equally high neighbours get one roof height. Run all
+              neighbours in one command so they are joined to each other. Others are left as they are.
+              The model is NOT cut here (row_join --phase fit): the low poly is made from the whole house and
+              cut afterwards (5), so the closing wall is never torn by the reduction.            no GPU model
+  5 lowpoly   Blender: TRELLIS.2\blender_lowpoly.py makes the light version, at most --lowpoly-density
+              triangles per m2 for ordinary buildings. Row houses: then row_join.py --phase cut stretches the
+              low poly to 5 cm past each shared wall, cuts it exactly there and closes it with a wall made from
+              the cut's own outline (the uncut low poly stays in work\lowpoly\<name>_lowpoly_uncut.glb)
 
 Result per building, in buildings\<name>\  (name = way_<id>_<OSM name>, or --as dom for one building):
     <name>.glb             the model: metres, X east / Y up / -Z north, (0,0,0) = middle of the OSM outline on the
@@ -53,7 +62,10 @@ Options
     --colours qwen          keep Qwen's colours (default: real = pulled back to the rendered picture's)
     --qwen-args "..."       passed on to qwen_views.py, e.g. --qwen-args "--no-lightning --seed 7"
     --trellis-args "..."    passed on to trellis_lod2.py, e.g. --trellis-args "--yaw 180"
+    --join-args "..."       passed on to row_join.py, e.g. --join-args "--max-stretch 0.2 --no-seam"
     --lowpoly-args "..."    passed on to blender_lowpoly.py, e.g. --lowpoly-args "--error 0.001"
+    --lowpoly-density 25    ordinary buildings (not > 600 m2 / 20 m): low poly at most 25 triangles per m2 of
+                            outside surface (Schillerstrasse row: 4,100 middle, 6,600 end house); 0 = no cap
     --no-turn-snap          keep TRELLIS' own turn (no snap_turn.py; it can be run alone later, see its help)
     --keep-open             do not close ComfyUI / WSL afterwards
     --dry-run               only print what would be run
@@ -77,7 +89,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
-STEPS = ["prepare", "qwen", "trellis", "lowpoly"]
+STEPS = ["prepare", "qwen", "trellis", "join", "lowpoly"]
 COMPASS = {"n": 0, "ne": 45, "e": 90, "se": 135, "s": 180, "sw": 225, "w": 270, "nw": 315}
 BIG = 50.0                       # metres: above this TRELLIS' 1024 grid is too coarse for windows -> "ultra" first
 WSL_NOISE = ("bash: cannot set terminal process group", "bash: no job control in this shell")
@@ -408,7 +420,11 @@ class Building:
         if step == "trellis":                                # there, and made from the picture that is used now
             used, p = self.status().get("trellis", {}).get("picture"), self.photo()
             return self.model.is_file() and (used is None or p is None or used == p.name)
-        return self.lowpoly.is_file()
+        if step == "join":                                   # done after the model it was done on was made
+            st = self.status()
+            j, t = st.get("join", {}), st.get("trellis", {})
+            return bool(j.get("ok")) and self.model.is_file() and j.get("when", "") >= t.get("when", "")
+        return self.lowpoly.is_file() and self.status().get("lowpoly", {}).get("ok", True)   # False: e.g. not cut
 
     def write_summary(self):
         if self.s.dry or not self.dir.is_dir():
@@ -470,15 +486,26 @@ KIND = {"yes": "building", "house": "house", "detached": "detached house", "semi
         "industrial": "industrial building", "civic": "public building", "public": "public building"}
 
 
-def what_it_is(tags):
-    """a few words for Qwen from the OSM tags, e.g. 'a two-storey detached house with a gabled roof'"""
+MIN_HEIGHT = 2.0        # m: an outline with nothing standing higher on the NRW mesh is not generated
+
+
+def storeys(n):
+    return f"{NUMBER[n]}-storey" if n in NUMBER else f"{n}-storey"
+
+
+def what_it_is(tags, shared=0, part_levels=()):
+    """a few words for Qwen from the OSM tags, e.g. 'a two-storey detached house with a gabled roof'; shared = number
+    of walls it shares with neighbours (its picture then has a blank side: say it is a terraced house); part_levels:
+    storeys of its building:parts (a tower on a base: 'with a 12-storey part')"""
     kind = tags.get("building") or tags.get("building:part") or "yes"
     noun = KIND.get(kind, kind.replace("_", " "))
-    words = []
+    if shared and kind in ("yes", "house", "residential", "detached", "semidetached_house", "terrace"):
+        noun = "terraced house" if shared >= 2 else "end-of-terrace house"
+    words, lv = [], None
     try:
         lv = int(float(tags.get("building:levels", "")))
-        if lv in NUMBER:
-            words.append(f"{NUMBER[lv]}-storey")
+        if 0 < lv < 60:
+            words.append(storeys(lv))
     except ValueError:
         pass
     mat = tags.get("building:material", "")
@@ -488,7 +515,10 @@ def what_it_is(tags):
     roof = tags.get("roof:shape", "")
     if re.fullmatch(r"[a-z_\-]+", roof) and roof not in ("yes", "no"):
         text += f" with a {roof.replace('_', ' ')} roof"
-    return ("an " if text[0] in "aeiou" else "a ") + text
+    top = int(max(part_levels)) if part_levels else 0
+    if top >= (lv or 0) + 2 and top < 60:                    # a taller part (tower, high-rise block on a base)
+        text += f" and a {storeys(top)} part" if " with a " in text else f" with a {storeys(top)} part"
+    return ("an " if text[0] in "aeiou" and not text.startswith(("one", "uni", "eu")) else "a ") + text
 
 
 def nearest_view(meta, want):
@@ -534,6 +564,13 @@ def step_prepare(s, targets, a, redo):
                     raise StepError("nrw_building.py did not report a name")
                 b = Building(s, name)
             info = b.info()
+            if info.get("at_ground"):                             # building:levels=0, underground, layer < 0
+                raise StepError("OSM says nothing stands up there (building:levels=0 / underground / layer < 0: e.g. "
+                                "a yard over a garage) - not generated")
+            h = (info.get("mesh") or {}).get("height_m")
+            if h is not None and h < MIN_HEIGHT:                  # e.g. a yard between buildings mapped as one
+                raise StepError(f"the NRW mesh shows nothing standing higher than {h:.1f} m on this outline (gone, "
+                                f"a passage, or covered at ground level) - not generated")
             if b.view() is None or "prepare" in redo:
                 s.need("blender")
                 cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "render_views.py",
@@ -608,7 +645,9 @@ def step_qwen(s, buildings, a, redo):
             if a.qwen_mode == "faithful":
                 cmd.append("--faithful")
             if "--hint" not in extra:
-                cmd += ["--hint", what_it_is((b.info().get("osm") or {}).get("tags", {}))]
+                info = b.info()
+                cmd += ["--hint", what_it_is((info.get("osm") or {}).get("tags", {}), len(info.get("shared_walls") or []),
+                                             info.get("osm_part_levels") or ())]
             cmd += extra
             if b in draw:
                 log(f"  {b.name}: Qwen {dict(redraw='redraws', faithful='redraws (faithful)').get(a.qwen_mode, 'cleans')} "
@@ -743,6 +782,95 @@ def turn_snap(s, b, a):
     return r
 
 
+def join_cmd(s, args):
+    """row_join.py in Blender (the texture is read for the closing wall's colour), else in a Python with numpy"""
+    if s.blender and Path(s.blender).exists():
+        return [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "row_join.py", "--"] + args
+    if s.python_with_numpy():
+        return [sys.executable, "-B", str(HERE / "row_join.py")] + args
+    raise StepError("row_join.py needs Blender or a Python with numpy")
+
+
+def join_phase(a):
+    """fit (default: the low poly is cut after it is made) unless --join-args says --phase all / cut"""
+    j = shlex.split(a.join_args or "")
+    return j[j.index("--phase") + 1] if "--phase" in j and j.index("--phase") + 1 < len(j) else "fit"
+
+
+def step_join(s, buildings, a, redo):
+    """row_join.py once for all buildings of this run that share a wall (so neighbours are joined to each other)"""
+    need = todo(buildings, "join", redo)
+    if not need:
+        return log("  nothing to do")
+    joining = []
+    for b in need:
+        walls = b.info().get("shared_walls")
+        if walls is None or not walls:
+            why = ("cut-out made before shared walls were looked for - '--redo prepare' to join it" if walls is None
+                   else "no wall shared with a neighbour")
+            if not s.dry:
+                b.mark("join", True, note=why if walls is None else None)
+            log(f"  {b.name}: {why}")
+        elif not b.model.is_file() and not s.dry:
+            b.failed = ("join", "no model")
+            b.mark("join", False, note="no model")
+        else:
+            joining.append(b)
+    if not joining:
+        return
+    rep = s.root / "_logs" / f"join_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    phase = join_phase(a)
+    args = ([b.name for b in joining] + ["--buildings", str(s.root), "--report", str(rep)]
+            + ([] if "--phase" in (a.join_args or "") else ["--phase", phase]) + shlex.split(a.join_args or ""))
+    cmd = join_cmd(s, args)
+    log(f"  joining {len(joining)} building(s) at their shared walls: " + ", ".join(b.name for b in joining))
+    t0 = time.time()
+    logf = s.root / "_logs" / "join.log"
+    code = run(cmd, logf, dry=s.dry, drop=("Read ", "Blender ", "INFO"))
+    if s.dry:
+        return
+    res = read_json(rep, {})
+    for b in joining:
+        r = res.get(b.name)
+        if code or not r or not r.get("ok"):
+            msg = (r or {}).get("message") or f"row_join.py failed (exit code {code}) - see {logf}"
+            b.failed = ("join", msg)
+            b.mark("join", False, note=msg)
+            log(f"  {b.name}: join FAILED - {msg}")
+            b.write_summary()
+            continue
+        if r.get("changed") and b.lowpoly.is_file():       # made from the model before the join
+            os.replace(b.lowpoly, b.work / (b.lowpoly.name + ".old"))
+        notes = [f"{w.get('neighbour')}: {w.get('did')}" for w in r.get("walls", [])]
+        lv = r.get("level")
+        if isinstance(lv, dict) and abs(lv.get("factor", 1.0) - 1.0) >= 0.001:
+            notes.append(f"height x{lv['factor']:.3f} (one roof height with its neighbours)")
+        b.mark("join", True, time.time() - t0, note="; ".join(notes), phase=phase,
+               result={k: r[k] for k in ("walls", "level", "triangles_before", "triangles_after", "wall_colour_srgb")
+                       if k in r})
+        b.write_summary()
+
+
+def lowpoly_budget(b, density):
+    """most triangles for an ordinary building's low poly: density x its surface seen from outside (roof ~1.2 x the
+    outline, walls that are not shared with a neighbour x height). None for special buildings (> 600 m2 or
+    > 20 m high) and when the outline is not known: then only blender_lowpoly's error goal decides."""
+    info = b.info()
+    rings = (info.get("outline") or {}).get("outer_m") or []
+    h = float((info.get("mesh") or {}).get("height_m") or 0)
+    if not rings or density <= 0 or h <= 0:
+        return None
+    r = rings[0]
+    area = abs(sum(r[i][0] * r[i + 1][1] - r[i + 1][0] * r[i][1] for i in range(len(r) - 1))) / 2
+    per = sum(((r[i + 1][0] - r[i][0]) ** 2 + (r[i + 1][1] - r[i][1]) ** 2) ** 0.5 for i in range(len(r) - 1))
+    if area > 600 or h > 20:
+        return None
+    shared = sum(float(w.get("length") or 0) for w in info.get("shared_walls") or []   # (a side that rises above
+                 if (w.get("rises_above") or 0) < 0.25)                                    # its neighbour shows)
+    surface = 1.2 * area + max(per - shared, 0.0) * h
+    return int(min(30000, max(1500, round(surface * density, -2))))
+
+
 def step_lowpoly(s, buildings, a, redo):
     need = todo(buildings, "lowpoly", redo)
     if not need:
@@ -756,7 +884,10 @@ def step_lowpoly(s, buildings, a, redo):
         ldir = b.work / "lowpoly"
         cmd = [s.blender, "-b", "--python-exit-code", "1", "-P", s.trellis / "blender_lowpoly.py", "--", b.model,
                "--out", ldir, "--overwrite"] + shlex.split(a.lowpoly_args or "")
-        log(f"  {b.name}: low poly in Blender")
+        budget = None if "--max-faces" in (a.lowpoly_args or "") else lowpoly_budget(b, a.lowpoly_density)
+        if budget:
+            cmd += ["--max-faces", str(budget)]
+        log(f"  {b.name}: low poly in Blender" + (f" (at most {budget:,} triangles for its size)" if budget else ""))
         code = run(cmd, b.logs / "lowpoly.log", dry=s.dry, drop=("Fra:", "Saved:", " Time:", "Read "))
         if s.dry:
             return
@@ -764,7 +895,34 @@ def step_lowpoly(s, buildings, a, redo):
         if code or not res.is_file():
             raise StepError(f"Blender made no low poly (exit code {code}) - see {b.logs / 'lowpoly.log'}")
         os.replace(res, b.lowpoly)
+        j = b.status().get("join", {})
+        if j.get("ok") and j.get("phase") == "fit" and b.info().get("shared_walls"):
+            return cut_lowpoly(s, b)
     each(need, "lowpoly", redo, work)
+
+
+def cut_lowpoly(s, b):
+    """row_join.py --phase cut on this building's new low poly: cut at the shared walls, closed exactly"""
+    rep = b.work / "lowpoly" / "cut_report.json"
+    if rep.is_file():
+        rep.unlink()
+    log(f"  {b.name}: cutting the low poly at its shared wall(s)")
+    code = run(join_cmd(s, [b.name, "--buildings", str(s.root), "--phase", "cut", "--report", str(rep)]),
+               b.logs / "lowpoly_cut.log", dry=s.dry, drop=("Read ", "Blender ", "INFO"))
+    if s.dry:
+        return None
+    r = read_json(rep, {}).get(b.name)
+    if code or not r or not r.get("ok"):
+        raise StepError((r or {}).get("message") or f"row_join.py --phase cut failed (exit code {code}) - see "
+                        f"{b.logs / 'lowpoly_cut.log'} (the low poly is there but not cut)")
+    walls = r.get("walls", [])
+    log(f"  {b.name}: low poly {r.get('triangles_before', 0):,} -> {r.get('triangles_after', 0):,} triangles, "
+        + ", ".join(f"closed {w['closing_wall']['how']}" if "closing_wall" in w else "own side kept (higher)"
+                    for w in walls))
+    return {"note": "at " + ", ".join(f"{w.get('neighbour')} (" + (f"cut, closed {w['closing_wall']['how']}"
+                                                                  if "closing_wall" in w else "higher: own side kept")
+                                     + ")" for w in walls),
+            "cut": {k: r[k] for k in ("walls", "triangles_before", "triangles_after") if k in r}}
 
 
 # ----------------------------------------------------------------------------- check / list / report
@@ -781,6 +939,7 @@ def check(s):
     line((HERE / "nrw_building.py").is_file() and (HERE / "render_views.py").is_file(), "nrw_building.py, render_views.py", HERE)
     line(True if (HERE / "snap_turn.py").is_file() else None, "snap_turn.py (turn to the OSM walls)",
          HERE / "snap_turn.py" if (HERE / "snap_turn.py").is_file() else "not there - models keep TRELLIS' turn")
+    line((HERE / "row_join.py").is_file() and (HERE / "rowgeom.py").is_file(), "row_join.py, rowgeom.py (row houses)", HERE)
     npok = s.python_with_numpy()
     line(True if npok else None, "numpy in this Python", "yes" if npok else "no - nrw_building.py will run in Blender's Python instead")
     bl = s.blender and Path(s.blender).exists()
@@ -882,9 +1041,12 @@ def main():
     ap.add_argument("--quality", default="auto", choices=["auto", "draft", "game", "high", "ultra"])
     ap.add_argument("--colours", choices=["real", "qwen"], default="real")
     ap.add_argument("--seed", type=int, default=42)
-    for k in ("prepare", "render", "qwen", "trellis", "lowpoly"):
+    for k in ("prepare", "render", "qwen", "trellis", "join", "lowpoly"):
         ap.add_argument(f"--{k}-args", help=argparse.SUPPRESS if k in ("prepare", "render") else f"extra options for the {k} script")
     ap.add_argument("--no-turn-snap", action="store_true", help="keep TRELLIS' own turn (no snap_turn.py)")
+    ap.add_argument("--lowpoly-density", type=float, default=25.0,
+                    help="ordinary buildings: low poly at most this many triangles per m2 of outside surface "
+                         "(Schillerstrasse: 4,100 per middle house, 6,600 per end house; 0 = only the error goal)")
     ap.add_argument("--keep-open", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--root", help="folder of the buildings (default: buildings next to this script)")
@@ -937,7 +1099,7 @@ def main():
     t_all = time.time()
     s.root.mkdir(parents=True, exist_ok=True)
 
-    log(f"===== step 1/4: prepare (OSM, NRW mesh, pictures)   {now()}")
+    log(f"===== step 1/5: prepare (OSM, NRW mesh, pictures)   {now()}")
     if "prepare" in steps:
         buildings = step_prepare(s, targets, a, redo)
     else:
@@ -956,9 +1118,10 @@ def main():
     for b in real:
         if not b.failed and not b.done("prepare") and not s.dry:
             b.failed = ("prepare", "no cut-out / picture yet")
-    table = (("qwen", "step 2/4: qwen (ComfyUI cleans the picture)", step_qwen),
-             ("trellis", "step 3/4: trellis (WSL, one picture -> model, placed on the cut-out)", step_trellis),
-             ("lowpoly", "step 4/4: lowpoly (Blender)", step_lowpoly))
+    table = (("qwen", "step 2/5: qwen (ComfyUI cleans the picture)", step_qwen),
+             ("trellis", "step 3/5: trellis (WSL, one picture -> model, placed on the cut-out)", step_trellis),
+             ("join", "step 4/5: join (row houses: models meet at their shared walls)", step_join),
+             ("lowpoly", "step 5/5: lowpoly (Blender)", step_lowpoly))
     try:
         for step, title, fn in table:
             log(f"\n===== {title}   {now()}")

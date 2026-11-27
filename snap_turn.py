@@ -5,7 +5,8 @@ mesh cut-out, which can miss by 20-30 deg when the cut-out is messy (trees, terr
 came out turned ~25 deg. This script measures the wall direction of the model (area-weighted wall normals) and of
 the OSM outline (length-weighted edges), both modulo 90 deg, and turns the model by the difference about its own
 centre. Position and size stay as they are. A turn of 90 / 180 / 270 deg more is only taken when it makes the
-walls clearly fit the outline better (L-shapes etc.); for plain rectangles the smallest turn is kept.
+whole shape clearly fit the NRW mesh cut-out better in 3D (towers, facade, wings); without a cut-out, when the
+ground-floor walls clearly fit the OSM outline better. For plain rectangles the smallest turn is kept.
 
 The turn goes into the GLB's top-level node transform (the mesh data is not touched); Blender, blender_lowpoly.py,
 place_buildings.py and Unreal apply it. Running it again measures again: an already snapped model stays as it is.
@@ -44,6 +45,10 @@ MIN_SHARE_MODEL = 0.35 # model walls on the main direction (mod 90) - else no cl
 MIN_SHARE_REF = 0.5    # same for the reference (OSM outline / cut-out)
 FLIP_BETTER = 0.75     # a turn of +-90/180 deg more is taken only if the walls' distance to the outline drops below
 FLIP_MIN_M = 0.4       # this share of the smallest turn's AND by at least this many metres
+FLIP_3D_BETTER = 0.8   # with the NRW cut-out: +-90/180 more only if the model's whole shape (3D, roofs and towers
+FLIP_3D_MIN_M = 0.3    # included) lies this much closer to the cut-out. The ground floor alone vs the OSM outline
+                       # flipped the Marktkirche 180 deg (way/36071966, 2026-11-23): TRELLIS had added a courtyard
+                       # at the back that landed on the outline's attached-building edge.
 MIN_TURN = 0.3         # deg: smaller turns are not worth writing
 
 
@@ -75,7 +80,14 @@ def write_glb(path, j, rest):
     out = struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(js) + len(rest)) + struct.pack("<II", len(js), 0x4E4F534A)
     tmp = Path(str(path) + ".part")
     tmp.write_bytes(out + js + rest)
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except PermissionError:                       # a folder where files can't be replaced: write in place
+        Path(path).write_bytes(out + js + rest)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 COMP = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
@@ -239,6 +251,30 @@ def dist_to_segments(p, segs):
     return np.linalg.norm(p[:, None, :] - q, axis=-1).min(1)
 
 
+def sample_tris(V, T, n, rng):
+    """n points spread over the triangles by area"""
+    a, b = V[T[:, 1]] - V[T[:, 0]], V[T[:, 2]] - V[T[:, 0]]
+    w = 0.5 * np.linalg.norm(np.cross(a, b), axis=1)
+    if w.sum() <= 0:
+        return V[:1].copy()
+    i = rng.choice(len(T), n, p=w / w.sum())
+    r1, r2 = rng.random(n), rng.random(n)
+    f = r1 + r2 > 1
+    r1[f], r2[f] = 1 - r1[f], 1 - r2[f]
+    return V[T[i, 0]] + r1[:, None] * a[i] + r2[:, None] * b[i]
+
+
+def median_nearest(P, Q, chunk=256):
+    """median distance from each point of P to its nearest point of Q (both n x 3)"""
+    qq = (Q * Q).sum(1)
+    out = np.empty(len(P))
+    for s in range(0, len(P), chunk):
+        p = P[s:s + chunk]
+        d2 = (p * p).sum(1)[:, None] + qq[None, :] - 2.0 * (p @ Q.T)
+        out[s:s + chunk] = np.sqrt(np.maximum(d2.min(1), 0.0))
+    return float(np.median(out))
+
+
 def rot2(deg):
     r = math.radians(deg)
     return np.array([[math.cos(r), -math.sin(r)], [math.sin(r), math.cos(r)]])
@@ -263,6 +299,7 @@ def measure(glb, info, ref, guide):
     r_dir = r_share = None
     segs = None
     g_dir = g_share = None
+    gV = gT = None
     if guide and Path(guide).is_file():
         gj, _, gb = read_glb(guide)
         gV, gT = glb_triangles(gj, gb)
@@ -315,12 +352,32 @@ def measure(glb, info, ref, guide):
             p = p - p.mean(0) + oc                                       # shape only, not position
             score[c] = float(np.median(dist_to_segments(p, segs)))
     turn = cands[0]
-    if score:
+    score3 = {}
+    if gV is not None and len(gT):                                       # the whole shape vs the NRW cut-out (3D):
+        rng = np.random.default_rng(1)                                   # decides +-90 / 180 when there is one
+        Pm = sample_tris(V, T, 3000, rng)
+        Pg = sample_tris(gV, gT, 20000, rng)
+        pv = np.array([piv[0], 0.0, -piv[1]])                            # (east, north) -> glTF (x, y, z)
+        for c in cands:
+            r = math.radians(c)
+            Ry = np.array([[math.cos(r), 0, math.sin(r)], [0, 1, 0], [-math.sin(r), 0, math.cos(r)]])
+            score3[c] = median_nearest((Pm - pv) @ Ry.T + pv, Pg)       # turned in place (fitted there)
+        best = min(score3, key=score3.get)
+        if (best != cands[0] and score3[best] < FLIP_3D_BETTER * score3[cands[0]]
+                and score3[cands[0]] - score3[best] > FLIP_3D_MIN_M):
+            turn = best
+        if score:
+            ob = min(score, key=score.get)
+            if ob != turn and ob != cands[0] and score[ob] < FLIP_BETTER * score[cands[0]]:
+                res["note"] = ((res.get("note") + "; ") if res.get("note") else "") + (
+                    f"OSM ground floor suggested {ob:+.1f} deg, the NRW cut-out (3D) did not - kept {turn:+.1f}")
+    elif score:
         best = min(score, key=score.get)
         if best != cands[0] and score[best] < FLIP_BETTER * score[cands[0]] and score[cands[0]] - score[best] > FLIP_MIN_M:
             turn = best
     res.update(ok=True, turn_deg=round(float(turn), 2),
-               fit_m={f"{c:+.1f}": round(s, 2) for c, s in score.items()} if score else None)
+               fit_m={f"{c:+.1f}": round(s, 2) for c, s in score.items()} if score else None,
+               fit3d_m={f"{c:+.1f}": round(s, 2) for c, s in score3.items()} if score3 else None)
     return res
 
 

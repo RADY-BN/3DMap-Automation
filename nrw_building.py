@@ -18,6 +18,10 @@ mesh's walls stand up to ~2 m off the OSM line). In that strip the ground is tak
 1 m above the ground next to it), and so is whatever lies inside a neighbouring building's outline (more than
 0.75 m in) and everything that does not hang on the building (tree tops, cars). Where a neighbour touches the
 building the mesh has no wall, so the cut-out is open on that side.
+Walls shared with a neighbour (row houses: the OSM outlines touch, see rowgeom.py): the cut-out is cut exactly
+on that line (roof and facades of the row run on in the mesh), building.json lists them as "shared_walls", and
+the cameras that would look at such a side are turned towards the front / back (20 deg off it) instead.
+render_views.py closes that side with a plain wall in the pictures; row_join.py cuts the TRELLIS model there.
 Courtyards (inner rings of the outline) stay open.
 
 Frame of the GLB: X east, Y up, -Z north (Blender after import: X east, Y north, Z up), metres. (0, 0) is the
@@ -45,6 +49,8 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import rowgeom                                                        # noqa: E402  (next to this script)
 OVERPASS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter"]
 UA = "mapgen-automation/1.0 (one building per request; Uni Paderborn research)"
@@ -53,6 +59,92 @@ DRIVABLE = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassifi
             "living_street", "service", "motorway_link", "trunk_link", "primary_link", "secondary_link",
             "tertiary_link"}
 NO_STREET = {"steps", "corridor", "elevator", "platform", "construction", "proposed"}
+ROW_VIEW_DEG = 20.0             # a camera that would look at a shared wall is turned to this far off the facade
+WALL_BIN = 1.0                  # m: height profiles along a shared wall
+RISES = 1.0                     # m: a building "rises above" its neighbour where its top is this much higher
+
+
+def at_ground(tags):
+    """OSM says nothing stands up there: building:levels=0 (an underground garage's roof, a yard over it),
+    location=underground, layer < 0 - not a wall for its neighbours, not generated"""
+    try:
+        lv = float(tags.get("building:levels", "x"))
+    except ValueError:
+        lv = None
+    try:
+        layer = float(tags.get("layer", "0"))
+    except ValueError:
+        layer = 0.0
+    try:
+        h = float(str(tags.get("height", "0")).split()[0])
+    except ValueError:
+        h = 0.0
+    return bool((lv == 0 and h < 2 and tags.get("roof:levels") in (None, "0"))
+                or tags.get("location") in ("underground", "underwater") or layer < 0)
+
+
+def wall_side(cx, cy, w):
+    """(distance from the wall, + = into the neighbour; along it from a; along within the wall +-0.5 m)"""
+    a, e, n, L = rowgeom.frame(w)
+    dx, dy = cx - a[0], cy - a[1]
+    s, t = dx * n[0] + dy * n[1], dx * e[0] + dy * e[1]
+    return s, t, (t > -0.5) & (t < L + 0.5)
+
+
+def facing(nrm, w):
+    """per triangle: upright (|nz| < 0.5) and how much it faces the neighbour (+1) or away from it (-1)"""
+    _, _, n, _ = rowgeom.frame(w)
+    ln = np.maximum(np.linalg.norm(nrm, axis=1), 1e-12)
+    hz = np.linalg.norm(nrm[:, :2], axis=1)
+    return np.abs(nrm[:, 2]) / ln < 0.5, (nrm[:, 0] * n[0] + nrm[:, 1] * n[1]) / np.maximum(hz, 1e-12)
+
+
+def outward_at(px, py, outer, inner):
+    """outward direction (x, y) of the outline edge nearest to each point"""
+    best = np.full(len(px), np.inf)
+    ox, oy = np.zeros(len(px)), np.zeros(len(px))
+    for r in outer + inner:
+        for (ax, ay), (bx, by) in zip(r[:-1], r[1:]):
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-9:
+                continue
+            t = np.clip(((px - ax) * dx + (py - ay) * dy) / l2, 0, 1)
+            d = np.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            l = math.sqrt(l2)
+            nx, ny = dy / l, -dx / l
+            mx, my = (ax + bx) / 2 + 0.4 * nx, (ay + by) / 2 + 0.4 * ny
+            if inside_outline(np.array([mx]), np.array([my]), outer, inner)[0]:
+                nx, ny = -nx, -ny
+            k = d < best
+            best[k], ox[k], oy[k] = d[k], nx, ny
+    return ox, oy
+
+
+def local_top(cx, cy, cz, roof, cell=2.0, reach=2):
+    """per point: the highest roof (roof = this building's up-facing triangles) within reach cells around it"""
+    out = np.full(len(cx), -np.inf)
+    if not roof.any():
+        return out
+    x0, y0 = cx.min(), cy.min()
+    ix, iy = ((cx - x0) / cell).astype(int), ((cy - y0) / cell).astype(int)
+    g = np.full((ix.max() + 1 + 2 * reach, iy.max() + 1 + 2 * reach), -np.inf)
+    np.maximum.at(g, (ix[roof] + reach, iy[roof] + reach), cz[roof])
+    m = g.copy()
+    for dx in range(-reach, reach + 1):
+        for dy in range(-reach, reach + 1):
+            m = np.maximum(m, np.roll(np.roll(g, dx, 0), dy, 1))
+    return m[ix + reach, iy + reach]
+
+
+def top_profile(t, z, L):
+    """highest z in each WALL_BIN along the wall (None where nothing stands)"""
+    k = max(1, int(math.ceil(L / WALL_BIN)))
+    out = np.full(k, -np.inf)
+    if len(t):
+        i = np.clip((t / WALL_BIN).astype(int), 0, k - 1)
+        np.maximum.at(out, i, z)
+    return out
 AZ_RE = re.compile(r"az(?:im)?_?(-?\d+(?:\.\d+)?)", re.I)           # how the TRELLIS.2 scripts read an angle
 
 
@@ -571,14 +663,19 @@ def main():
     org = np.array([E0, N0])
     outer, inner = [r - org for r in outer_u], [r - org for r in inner_u]
     axis, long_side, short_side = min_rect(np.concatenate(outer))
-    neighbours = []                                                   # outlines of the buildings next to it
-    for e in osm["elements"]:
-        if "building" in e.get("tags", {}) and not (e["type"] == kind and e["id"] == osm_id) and e["type"] != "node":
-            neighbours += [utm(r) - org for r in rings_of(e)[0]]
+    neighbours, nb_keyed = [], []                                     # outlines of the buildings next to it
+    outer_lo, outer_hi = np.concatenate(outer).min(0) - 20, np.concatenate(outer).max(0) + 20
     near_me = lambda r: (r[:, 0].max() > outer_lo[0] and r[:, 0].min() < outer_hi[0]
                          and r[:, 1].max() > outer_lo[1] and r[:, 1].min() < outer_hi[1])
-    outer_lo, outer_hi = np.concatenate(outer).min(0) - 20, np.concatenate(outer).max(0) + 20
-    neighbours = [r for r in neighbours if near_me(r)]
+    for e in osm["elements"]:
+        if "building" in e.get("tags", {}) and not (e["type"] == kind and e["id"] == osm_id) and e["type"] != "node":
+            for r in rings_of(e)[0]:
+                r = utm(r) - org
+                if near_me(r):
+                    neighbours.append(r)
+                    if not at_ground(e.get("tags", {})):              # (a yard over a garage is no wall)
+                        nb_keyed.append((f"{e['type']}/{e['id']}", r))
+    shared = rowgeom.shared_walls(outer, nb_keyed)                    # walls standing against a neighbour
     ring_w = 12.0
     pad = a.margin + ring_w
     lo, hi = allp.min(0) - pad, allp.max(0) + pad
@@ -597,7 +694,8 @@ def main():
     log(f"  {len(picked)} pieces ({time.time() - t0:.0f} s)")
 
     # ---- sort every triangle: inside the outline / strip next to it / ring further out (for the ground)
-    pieces, n_neigh = [], 0
+    pieces, n_neigh, n_nbwall = [], 0, 0
+    prof = [dict(nb_t=[], nb_z=[], own_t=[], own_z=[]) for _ in shared]
     for n in picked:
         p, uv, jpg = nm.read_piece(cache, n)
         tri = p.reshape(-1, 3, 3)
@@ -610,20 +708,55 @@ def main():
         ins = inside_outline(cx, cy, outer, inner)
         d = dist_outline(cx, cy, outer + inner)
         zone = np.where(ins, 0, np.where(d <= a.margin, 1, np.where(d <= pad, 2, 3)))
+        nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        mine = np.zeros(len(tri), bool)                               # this building's wall above a lower neighbour
+        zmax = tri[:, :, 2].max(1)
+        for w, pr in zip(shared, prof):
+            sd, al, on = wall_side(cx, cy, w)
+            up, f = facing(nrm, w)
+            near = on & (np.abs(sd) < a.margin)
+            mine |= near & up & (f > 0.5)
+            theirs = near & up & (f < -0.5) & (zone < 3)              # the neighbour's wall above this building
+            n_nbwall += int(theirs.sum())
+            zone[theirs] = 3
+            q = on & (sd > 0.5) & (sd < 2.0) & ~(up & (f > 0.5))      # the neighbour's top along the wall (not
+                                                                      # this building's wall standing over it)
+            pr["nb_t"].append(al[q]); pr["nb_z"].append(zmax[q])
         for r in neighbours:                                          # what stands on a neighbour's ground is not ours
-            cand = np.flatnonzero((zone == 1) | (zone == 2))
+            cand = np.flatnonzero(((zone == 1) | (zone == 2)) & ~mine)
             if len(cand):
                 hit = cand[in_ring(cx[cand], cy[cand], r) & ((zone[cand] == 2) | (d[cand] > 0.75))]
                 n_neigh += int((zone[hit] == 1).sum())
                 zone[hit] = 3
-        nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        zone[mine & (zone == 2)] = 1
         area = np.linalg.norm(nrm, axis=1)
         nz = np.abs(nrm[:, 2]) / np.maximum(area, 1e-12)
         keep = zone < 3
+        un = nrm / np.maximum(area, 1e-12)[:, None]
         pieces.append(dict(n=n, tri=tri[keep], uv=uvt[keep], cx=cx[keep], cy=cy[keep], cz=c[keep, 2],
-                           zone=zone[keep], nz=nz[keep], d=d[keep], jpg=jpg))
+                           zone=zone[keep], nz=nz[keep], d=d[keep], un=un[keep], jpg=jpg))
     cat = lambda k: np.concatenate([p[k] for p in pieces]) if pieces else np.zeros(0)
-    zone, nz, cz, cx, cy, d = (cat(k) for k in ("zone", "nz", "cz", "cx", "cy", "d"))
+    zone, nz, cz, cx, cy, d, un = (cat(k) for k in ("zone", "nz", "cz", "cx", "cy", "d", "un"))
+    # what stands in the strip around the outline higher than this building's roof next to it, and a wall next to
+    # the outline that faces INTO this building above its roof, is a neighbour's (a taller building behind or beside
+    # it); this building's own walls face out and end at its roof. Roof = up-facing inside the outline, 1 m in
+    # (a taller neighbour's eaves can reach over the line)
+    up_in = (zone == 0) & (un[:, 2] > 0.5)
+    roof_here = local_top(cx, cy, cz, up_in & (d > 1.0) if (up_in & (d > 1.0)).sum() >= 10 else up_in)
+    near_ol = (zone <= 1) & (d <= a.margin) & (np.abs(un[:, 2]) < 0.5)
+    ox, oy = outward_at(cx[near_ol], cy[near_ol], outer, inner)
+    hz = np.maximum(np.linalg.norm(un[near_ol, :2], axis=1), 1e-12)
+    inward = (un[near_ol, 0] * ox + un[near_ol, 1] * oy) / hz < -0.5
+    foreign = np.zeros(len(zone), bool)
+    foreign[np.flatnonzero(near_ol)[inward & (cz[near_ol] > roof_here[near_ol] + 1.0)]] = True
+    foreign |= (zone == 1) & (cz > roof_here + 1.0)
+    foreign |= (zone == 0) & (d < 1.0) & (np.abs(un[:, 2]) < 0.5) & (cz > roof_here + 3.0)   # (chimneys stay)
+    cand = np.flatnonzero(foreign)                                    # only where a neighbour stands (a detached
+    if len(cand):                                                     # building keeps all of its own)
+        nb_d = dist_outline(cx[cand], cy[cand], neighbours) if neighbours else np.full(len(cand), np.inf)
+        foreign[cand[nb_d > a.margin + 2.5]] = False
+    n_nbwall += int(foreign.sum())
+    zone[foreign] = 3
     if not (zone == 0).any():
         sys.exit("NRW mesh: no triangles inside the outline (mesh and OSM do not overlap here)")
 
@@ -645,21 +778,58 @@ def main():
     _, vid = np.unique(np.round(tri_all[keep].reshape(-1, 3) * 100).astype(np.int64), axis=0, return_inverse=True)
     lab = components(vid.reshape(-1, 3))
     good = np.isin(lab, np.unique(lab[zone[keep] == 0]))
+    above = cz[keep] - np.where(np.isfinite(roof_here[keep]), roof_here[keep], -1e9)   # pieces floating above the
+    low = np.full(lab.max() + 1, np.inf)                                                  # roof (what was left of a
+    np.minimum.at(low, lab, above)                                                        # neighbour's wall): not ours
+    good &= low[lab] <= 1.0
     kept = np.flatnonzero(keep)[good]
     final = np.zeros(len(zone), bool)
     final[kept] = True
     log(f"  cut out: {final.sum():,} triangles ({(zone == 0).sum():,} inside the outline, "
         f"{(final & (zone == 1)).sum():,} in the {a.margin:g} m strip; left out there: {is_ground.sum():,} ground, "
-        f"{n_neigh:,} on neighbouring buildings, {(~good).sum():,} loose)")
+        f"{n_neigh:,} on neighbouring buildings, {(~good).sum():,} loose"
+        + (f"; {n_nbwall:,} of a neighbour's wall standing above it" if n_nbwall else "") + ")")
+    zmax_all = np.concatenate([p["tri"][:, :, 2].max(1) for p in pieces])
+    for w, pr in zip(shared, prof):                                   # heights along each shared wall
+        sd, al, on = wall_side(cx, cy, w)
+        q = final & on & (sd > -2.0) & (sd < a.margin)
+        pr["own_t"].append(al[q]); pr["own_z"].append(zmax_all[q])
+        L = w["length"]
+        nb = top_profile(np.concatenate(pr["nb_t"]), np.concatenate(pr["nb_z"]), L) - ground
+        own = top_profile(np.concatenate(pr["own_t"]), np.concatenate(pr["own_z"]), L) - ground
+        both = np.isfinite(nb) & np.isfinite(own)
+        w["heights"] = {"bin_m": WALL_BIN,
+                        "this_top_m": [round(float(v), 2) if np.isfinite(v) else None for v in own],
+                        "neighbour_top_m": [round(float(v), 2) if np.isfinite(v) else None for v in nb],
+                        "note": "highest point of this building / of the neighbour next to the wall, per bin along it "
+                                "from a, metres above this building's Y = 0 (None: nothing there)"}
+        w["rises_above"] = round(float((own[both] > nb[both] + RISES).sum() / max(1, len(own))), 2)
+        w["neighbour_top_max_m"] = round(float(nb[np.isfinite(nb)].max()), 2) if np.isfinite(nb).any() else None
 
     # ---- GLB in the building's frame
-    parts, off, top = [], 0, -1e9
+    parts, off, top, n_cut = [], 0, -1e9, 0
     for p in pieces:
         k = final[off:off + len(p["tri"])]
         off += len(p["tri"])
         if not k.any():
             continue
-        vp, vuv, idx, nrm = nm.weld(p["tri"][k].reshape(-1, 3), p["uv"][k].reshape(-1, 2))
+        tri, uvt = p["tri"][k], p["uv"][k]
+        if shared:                                                    # end exactly at the walls shared with a neighbour
+            loc = tri - np.array([E0, N0, 0.0])
+            n0 = len(loc)
+            for w in shared:                                          # (its own wall above the neighbour stays)
+                fn = np.cross(loc[:, 1] - loc[:, 0], loc[:, 2] - loc[:, 0])
+                up, f = facing(fn, w)
+                sd, _, on = wall_side(loc[:, :, 0].mean(1), loc[:, :, 1].mean(1), w)
+                stay = on & up & (f > 0.5) & (sd < a.margin)
+                cut, (uvc,) = rowgeom.clip_soup(loc[~stay], [uvt[~stay].astype(np.float64)], w, a.margin + 0.5)
+                loc = np.concatenate([cut, loc[stay]])
+                uvt = np.concatenate([uvc, uvt[stay].astype(np.float64)])
+            n_cut += max(0, n0 - len(loc))
+            if not len(loc):
+                continue
+            tri = loc + np.array([E0, N0, 0.0])
+        vp, vuv, idx, nrm = nm.weld(tri.reshape(-1, 3), np.asarray(uvt, np.float32).reshape(-1, 2))
         top = max(top, float(vp[:, 2].max()))
         loc = np.stack([vp[:, 0] - E0, vp[:, 2] - ground, -(vp[:, 1] - N0)], 1)
         parts.append((f"n{p['n']['index']}", loc, np.stack([nrm[:, 0], nrm[:, 2], -nrm[:, 1]], 1), vuv, idx, p["jpg"]))
@@ -684,7 +854,20 @@ def main():
         return bool(inside_outline(np.array([q[0]]), np.array([q[1]]), outer, inner)[0])
     part_h = [number(e["tags"].get("height")) for e in osm["elements"] if part_of_this(e)]
     part_h = [h for h in part_h if h]
+    part_lv = [number(e["tags"].get("building:levels")) for e in osm["elements"] if part_of_this(e)]
+    part_lv = [v for v in part_lv if v]
     views = [int(round((axis + 45 + 90 * k) % 360)) for k in range(4)]
+    if shared:                                       # a corner camera that sees a shared wall: turned to its facade
+        sides = [(bearing_of(w["n"]), w["length"]) for w in shared]
+        is_shared = lambda b: sum(L for sb, L in sides if abs((sb - b + 180) % 360 - 180) < 30) > 0.4 * long_side
+        turned = []
+        for v in views:
+            r1, r2 = (v - 45) % 360, (v + 45) % 360
+            if is_shared(r1) != is_shared(r2):
+                f = r2 if is_shared(r1) else r1
+                v = int(round((f + math.copysign(ROW_VIEW_DEG, (v - f + 180) % 360 - 180)) % 360))
+            turned.append(v)
+        views = turned
     blocked = [round(neighbour_wall_share(outer, neighbours, v), 3) for v in views]
 
     lat0, lon0 = nm.from_utm32(E0, N0)
@@ -706,6 +889,8 @@ def main():
                  "source": nm.SERVICE, "licence": "Datenlizenz Deutschland - Zero - 2.0"},
         "osm_height_m": number(tags.get("height")), "osm_levels": number(tags.get("building:levels")),
         "osm_part_heights_m": sorted(set(part_h)),
+        "osm_part_levels": sorted(set(part_lv)),
+        "at_ground": at_ground(tags),
         "outline": {"long_side_m": round(long_side, 2), "short_side_m": round(short_side, 2),
                     "long_side_bearing_deg": round(axis, 1),
                     "outer_m": [np.round(r, 2).tolist() for r in outer],
@@ -715,6 +900,12 @@ def main():
                   "note": "compass direction the front side faces (0 north, 90 east)"},
         "views_deg": views,
         "views_neighbour_wall": blocked,
+        "shared_walls": shared,
+        "shared_walls_note": ("walls standing against a neighbour (x east, y north, metres from origin_utm32; n points "
+                              "into the neighbour); the cut-out ends on them - except where this building's own wall "
+                              "stands above the neighbour; the neighbour's wall standing above this building is left "
+                              "out. heights: tops along the wall; rises_above: share of the wall where this "
+                              f"building is more than {RISES:g} m higher (row_join.py keeps its own side there)"),
         "files": {"guide": f"work/guide/{name}_guide.glb"},
     }
     with open(info_file, "w", encoding="utf-8") as fh:
@@ -722,6 +913,13 @@ def main():
     log(f"  {size[0]:.1f} m east-west x {size[2]:.1f} m north-south, {top - ground:.1f} m high "
         f"(OSM height tag: {tags.get('height', '-')}); ground {ground:.1f} m"
         + (f" to {ground_hi:.1f} m" if ground_hi - ground > 1 else ""))
+    if shared:
+        log(f"  shared walls: " + ", ".join(
+            f"{w['length']:.1f} m with {w['neighbour']}"
+            + (f" (rises above it along {w['rises_above'] * 100:.0f} %)" if w.get("rises_above", 0) > 0.05 else "")
+            for w in shared)
+            + f" - the cut-out ends there up to the neighbour's height ({n_cut:,} triangles fewer); pictures get a "
+              "plain wall on that side up to that height")
     log(f"  front faces {'?' if front is None else f'{front:.0f} deg'} ({front_how}); corner views at "
         + ", ".join(f"{v} deg" + (f" ({b * 100:.0f} % of its walls are a neighbour's)" if b > 0.02 else "")
                     for v, b in zip(views, blocked)))
