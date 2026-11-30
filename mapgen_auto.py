@@ -11,10 +11,15 @@ Windows Python, in the Automation folder. The steps (all buildings go through on
 starts, so every program is loaded once):
 
   1 prepare   nrw_building.py: OSM outline + tags, the building cut out of the NRW 3D-Mesh (real size and place)
+              stands.py: its real height above the terrain (NRW nDOM) - an outline with nothing building-high on
+              it, a low small one (garage, container, low roof) or a strip on a taller building's wall (canopy,
+              balconies) is not made (--keep way/<id> makes it anyway)
               render_views.py (Blender): 4 corner pictures of that cut-out, one is chosen           no GPU model
   2 qwen      ComfyUI is started, TRELLIS.2\qwen_views.py --redraw turns the chosen (blurry) picture into a sharp
-              one: shape and layout kept, detail drawn new; ComfyUI is closed. recolor.py (Blender) then gives it
-              the real colours of the rendered picture back.
+              one: shape and layout kept, detail drawn new, the storeys kept (--storeys / --roof-storeys / --roof
+              from OSM: at least that many rows of windows, more where the picture shows more); ComfyUI is
+              closed. recolor.py (Blender) then gives it the real colours of the rendered picture back, region by
+              region.
   3 trellis   WSL: TRELLIS.2\trellis_lod2.py --follow 0 --fit-axes makes the model from that ONE picture and puts
               it onto the cut-out (size, turn, place, then length / width / height each on their own); WSL is
               closed again. Buildings over 50 m are tried at "ultra" first (finer grid: windows), then "high".
@@ -67,6 +72,8 @@ Options
     --lowpoly-density 25    ordinary buildings (not > 600 m2 / 20 m): low poly at most 25 triangles per m2 of
                             outside surface (Schillerstrasse row: 4,100 middle, 6,600 end house); 0 = no cap
     --no-turn-snap          keep TRELLIS' own turn (no snap_turn.py; it can be run alone later, see its help)
+    --keep way/261754971    make these even if stands.py says they are no building of their own
+                            (python stands.py --all lists what it says for every building)
     --keep-open             do not close ComfyUI / WSL afterwards
     --dry-run               only print what would be run
 Folders and programs are found by themselves (next to the Automation folder: TRELLIS.2, 3DMap,
@@ -88,6 +95,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import stands                                                  # noqa: E402  (next to this script)
 BASE = HERE.parent
 STEPS = ["prepare", "qwen", "trellis", "join", "lowpoly"]
 COMPASS = {"n": 0, "ne": 45, "e": 90, "se": 135, "s": 180, "sw": 225, "w": 270, "nw": 315}
@@ -489,11 +498,30 @@ KIND = {"yes": "building", "house": "house", "detached": "detached house", "semi
 MIN_HEIGHT = 2.0        # m: an outline with nothing standing higher on the NRW mesh is not generated
 
 
-def storeys(n):
+def storeys_word(n):
     return f"{NUMBER[n]}-storey" if n in NUMBER else f"{n}-storey"
 
 
-def what_it_is(tags, shared=0, part_levels=()):
+def storey_args(tags, part_levels=()):
+    """qwen_views.py options for the storeys and roof from OSM (none for a building with taller parts: its
+    storeys differ by part, the hint names them)"""
+    if part_levels:
+        return []
+    out = []
+    for key, opt in (("building:levels", "--storeys"), ("roof:levels", "--roof-storeys")):
+        try:
+            v = int(float(tags.get(key, "")))
+            if 0 < v < 60:
+                out += [opt, str(v)]
+        except ValueError:
+            pass
+    roof = tags.get("roof:shape", "")
+    if re.fullmatch(r"[a-z_\-]+", roof) and roof not in ("yes", "no"):
+        out += ["--roof", roof]
+    return out if "--storeys" in out or "--roof" in out else []
+
+
+def what_it_is(tags, shared=0, part_levels=(), storeys=True):
     """a few words for Qwen from the OSM tags, e.g. 'a two-storey detached house with a gabled roof'; shared = number
     of walls it shares with neighbours (its picture then has a blank side: say it is a terraced house); part_levels:
     storeys of its building:parts (a tower on a base: 'with a 12-storey part')"""
@@ -504,25 +532,35 @@ def what_it_is(tags, shared=0, part_levels=()):
     words, lv = [], None
     try:
         lv = int(float(tags.get("building:levels", "")))
-        if 0 < lv < 60:
-            words.append(storeys(lv))
+        if 0 < lv < 60 and storeys:                          # (with --storeys the prompt has its own sentence)
+            words.append(storeys_word(lv))
     except ValueError:
         pass
-    mat = tags.get("building:material", "")
-    if re.fullmatch(r"[a-z_]+", mat) and mat not in ("yes", "no"):
-        words.append(mat.replace("_", " "))
-    text = " ".join(words + [noun])
+    mat = tags.get("building:material", "")              # the material word makes Qwen draw a clean, evenly lit
+    if re.fullmatch(r"[a-z_]+", mat) and mat not in ("yes", "no"):  # wall (without it: the scan's sun and shade,
+        words.append(mat.replace("_", " "))              # smeared stone - 30 Nov); a wrong colour ("brick" on the
+    text = " ".join(words + [noun])                      # light Herz-Jesu-Kirche) is put right by recolor.py
     roof = tags.get("roof:shape", "")
     if re.fullmatch(r"[a-z_\-]+", roof) and roof not in ("yes", "no"):
         text += f" with a {roof.replace('_', ' ')} roof"
     top = int(max(part_levels)) if part_levels else 0
     if top >= (lv or 0) + 2 and top < 60:                    # a taller part (tower, high-rise block on a base)
-        text += f" and a {storeys(top)} part" if " with a " in text else f" with a {storeys(top)} part"
+        text += f" and a {storeys_word(top)} part" if " with a " in text else f" with a {storeys_word(top)} part"
     return ("an " if text[0] in "aeiou" and not text.startswith(("one", "uni", "eu")) else "a ") + text
 
 
 def nearest_view(meta, want):
     return min(meta["views"], key=lambda v: abs((v["bearing_deg"] - want + 180) % 360 - 180))
+
+
+def keep_it(a, key, name):
+    """--keep: way/<id>, the bare id or the folder name"""
+    for k in a.keep or ():
+        m = re.match(r"\s*(?:https?://\S*?/)?(way|relation|w|r)?[/ _]?(\d+)\s*$", k, re.I)
+        if k == name or (m and key.endswith(f"/{m.group(2)}")
+                         and (not m.group(1) or key[0] == m.group(1)[0].lower())):
+            return True
+    return False
 
 
 def step_prepare(s, targets, a, redo):
@@ -571,6 +609,18 @@ def step_prepare(s, targets, a, redo):
             if h is not None and h < MIN_HEIGHT:                  # e.g. a yard between buildings mapped as one
                 raise StepError(f"the NRW mesh shows nothing standing higher than {h:.1f} m on this outline (gone, "
                                 f"a passage, or covered at ground level) - not generated")
+            st = None
+            try:                                                  # its real height above the terrain (nDOM)
+                if not s.dry:
+                    st = stands.ensure(str(b.work), str(s.root / "_nrw_cache"), refresh="prepare" in redo)
+            except Exception as ex:                               # (no network / server): only the mesh test
+                log(f"  real height not measured ({ex}) - only the NRW mesh test was made")
+            if st:
+                ok, why = stands.verdict((info.get("osm") or {}).get("tags", {}), st)
+                kept = keep_it(a, key, b.name)
+                log(f"  stands: {why}" + ("  (--keep: made anyway)" if kept and not ok else ""))
+                if not ok and not kept:
+                    raise StepError(f"{why} - not generated (--keep {key} makes it anyway)")
             if b.view() is None or "prepare" in redo:
                 s.need("blender")
                 cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "render_views.py",
@@ -588,6 +638,8 @@ def step_prepare(s, targets, a, redo):
                 b.mark("prepare", True, time.time() - t0)
             else:
                 log("  cut-out and pictures already there")
+                if (b.status().get("prepare") or {}).get("ok") is False:     # (an earlier run had left it out)
+                    b.mark("prepare", True, time.time() - t0)
             if a.view is not None:                           # the user's choice of side
                 meta = b.views_meta()
                 v = nearest_view(meta, a.view)
@@ -644,10 +696,13 @@ def step_qwen(s, buildings, a, redo):
                 cmd.append("--redraw")
             if a.qwen_mode == "faithful":
                 cmd.append("--faithful")
+            info = b.info()
+            tags, parts = (info.get("osm") or {}).get("tags", {}), info.get("osm_part_levels") or ()
+            st = [] if "--storeys" in extra else storey_args(tags, parts)
             if "--hint" not in extra:
-                info = b.info()
-                cmd += ["--hint", what_it_is((info.get("osm") or {}).get("tags", {}), len(info.get("shared_walls") or []),
-                                             info.get("osm_part_levels") or ())]
+                cmd += ["--hint", what_it_is(tags, len(info.get("shared_walls") or []), parts,
+                                             storeys="--storeys" not in st)]
+            cmd += st
             cmd += extra
             if b in draw:
                 log(f"  {b.name}: Qwen {dict(redraw='redraws', faithful='redraws (faithful)').get(a.qwen_mode, 'cleans')} "
@@ -714,6 +769,9 @@ def step_trellis(s, buildings, a, redo):
                               + ([] if last else ["--no-fallback"]) + shlex.split(a.trellis_args or ""))
                 bash = " && ".join(["export PYTHONUNBUFFERED=1", f"conda activate {shlex.quote(s.env)}",
                                     f"cd {shlex.quote(wsl_path(s.trellis))}", f"mkdir -p {src} {dst}",
+                                    # an earlier run's results (another view) must not be copied back and used:
+                                    # Riemekestr. 5 / 1a got their 27 Nov models although TRELLIS made new ones
+                                    f"rm -f {src}/{shlex.quote(b.name)}_trellis_*",
                                     f"{{ {py}; rc=$?; cp -f {src}/{shlex.quote(b.name)}_trellis_* {src}/errors.log {dst}/ "
                                     f"2>/dev/null; exit $rc; }}"])
                 log(f"  {b.name}: TRELLIS.2 ({q}) from {photo.name}"
@@ -721,7 +779,9 @@ def step_trellis(s, buildings, a, redo):
                 code = run(wsl.command(bash), b.logs / "trellis.log", dry=s.dry, drop=WSL_NOISE)
                 if s.dry:
                     continue
-                res = sorted(tdir.glob(f"{b.name}_trellis_f000_*_s{a.seed}.glb"), key=lambda p: p.stat().st_mtime)
+                want = tdir / f"{b.name}_trellis_f000_az{photo.stem.rsplit('_az', 1)[-1]}_s{a.seed}.glb"
+                res = [want] if want.is_file() else \
+                    sorted(tdir.glob(f"{b.name}_trellis_f000_*_s{a.seed}.glb"), key=lambda p: p.stat().st_mtime)
                 if res and not code:
                     used = q
                     break
@@ -733,6 +793,8 @@ def step_trellis(s, buildings, a, redo):
                 raise StepError(f"TRELLIS made no model (exit code {code}) - see {b.logs / 'trellis.log'}"
                                 + (f" and {tdir / 'errors.log'}" if (tdir / "errors.log").is_file() else ""))
             meta = read_json(res[-1].with_suffix(".json"), {})
+            if Path(str(meta.get("photo", ""))).name not in ("", photo.name):   # never a model of another picture
+                raise StepError(f"{res[-1].name} was made from {Path(meta['photo']).name}, not {photo.name}")
             os.replace(res[-1], b.model)
             if b.lowpoly.is_file():                          # belongs to the model that was just replaced
                 os.replace(b.lowpoly, b.work / (b.lowpoly.name + ".old"))
@@ -1044,6 +1106,8 @@ def main():
     for k in ("prepare", "render", "qwen", "trellis", "join", "lowpoly"):
         ap.add_argument(f"--{k}-args", help=argparse.SUPPRESS if k in ("prepare", "render") else f"extra options for the {k} script")
     ap.add_argument("--no-turn-snap", action="store_true", help="keep TRELLIS' own turn (no snap_turn.py)")
+    ap.add_argument("--keep", nargs="+", default=[], metavar="WAY",
+                    help="make these even if stands.py says they are no building of their own (way/<id>, id, name)")
     ap.add_argument("--lowpoly-density", type=float, default=25.0,
                     help="ordinary buildings: low poly at most this many triangles per m2 of outside surface "
                          "(Schillerstrasse: 4,100 per middle house, 6,600 per end house; 0 = only the error goal)")

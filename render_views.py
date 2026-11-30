@@ -21,6 +21,7 @@ Which picture is chosen ("chosen" in views.json):
        cut-out is open ("neighbour_wall" = share of the walls seen from there, from OSM; "open_side" = share of
        the building's pixels that show the inside of a surface). A building built in on every side keeps its
        least blocked views.
+       A camera that sees the front side within 45 degrees may show up to 20 % inside (a building in a row).
     2. of the rest only cameras that see the front side at an angle of 60 degrees or less count (--front = the
        compass direction the front faces; without it all cameras count)
     3. of those the one with the most detail: brightness x sharpness of the building's pixels (the sunlit sides
@@ -43,6 +44,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rowgeom                                                        # noqa: E402  (next to this script)
 OPEN_MAX = 0.08                  # a view showing more inside than this share of the building is not used
 WALL_MAX = 0.15                  # ... or with more than this share of its walls standing against a neighbour
+FRONT_DEG, FRONT_OPEN_MAX = 45, 0.20   # a view that sees the front side within 45 deg may show up to 20 % inside
+                                       # (Koenigstrasse 25: the street side was left out at 13 %, the roof-only
+                                       # back side was used and Qwen drew 3 storeys + a pitched roof on a flat 4)
 
 
 def log(*a):
@@ -344,6 +348,9 @@ def main():
         os.remove(tmp)
 
     closed = [v for v in views if v["open_side"] <= OPEN_MAX and v["neighbour_wall"] <= WALL_MAX]
+    if a.front is not None:                                  # the front side is worth some open edge: a building
+        closed += [v for v in views if v not in closed and v["front_seen_at_deg"] <= FRONT_DEG  # in a row shows
+                   and v["open_side"] <= FRONT_OPEN_MAX and v["neighbour_wall"] <= WALL_MAX]     # its cut sides
     if not closed:                                           # built in on every side: the least blocked ones
         least = min(v["neighbour_wall"] + v["open_side"] for v in views)
         closed = [v for v in views if v["neighbour_wall"] + v["open_side"] <= least + 0.10]

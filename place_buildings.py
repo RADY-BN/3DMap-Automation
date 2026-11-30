@@ -82,6 +82,16 @@ def buildings_dir(given):
     sys.exit("no buildings\\ folder here - run from the Automation folder or give --buildings DIR")
 
 
+def not_generated(folder):
+    """mapgen_auto.py's note when it found this outline is no building of its own (stands.py), else None"""
+    try:
+        pr = json.loads((folder / "work" / "status.json").read_text(encoding="utf-8")).get("prepare", {})
+    except (OSError, ValueError):
+        return None
+    note = pr.get("note") or ""
+    return note if pr.get("ok") is False and "not generated" in note else None
+
+
 def resolve(item, bdir, full):
     """-> (name, folder, glb)"""
     p = Path(item)
@@ -112,6 +122,10 @@ def resolve(item, bdir, full):
                 sys.exit(f"{item}: no folder {kind}_{oid}_* in {bdir} (not generated yet?)")
             folder = hits[0]
     name = folder.name
+    why = not_generated(folder)
+    if why:
+        log(f"  {name}: not placed - {why}")
+        return name, folder, None
     glb = folder / (f"{name}.glb" if full else f"{name}_lowpoly.glb")
     if not glb.is_file():
         other = folder / (f"{name}_lowpoly.glb" if full else f"{name}.glb")
@@ -183,6 +197,8 @@ def main():
     jobs = []
     for it in items:
         name, folder, glb = resolve(it, bdir, a["full"])
+        if glb is None:
+            continue
         jobs.append((name, folder, glb, placement(name, folder, glb)))
     if not jobs:
         sys.exit("nothing to place")

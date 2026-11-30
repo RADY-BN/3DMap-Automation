@@ -62,6 +62,8 @@ NO_STREET = {"steps", "corridor", "elevator", "platform", "construction", "propo
 ROW_VIEW_DEG = 20.0             # a camera that would look at a shared wall is turned to this far off the facade
 WALL_BIN = 1.0                  # m: height profiles along a shared wall
 RISES = 1.0                     # m: a building "rises above" its neighbour where its top is this much higher
+ADDR_STREET_M = 35.0            # m: the street of the address counts for the front side if it runs this close
+CHURCHES = {"church", "cathedral", "chapel", "mosque", "synagogue", "temple", "shrine"}
 
 
 def at_ground(tags):
@@ -455,12 +457,62 @@ def facade_normal(q, outer, inner):
     return n
 
 
-def find_front(outer, inner, entrances, roads):
-    """-> (compass bearing the front faces, how it was found) or (None, reason)"""
-    def nearest_road_point(kinds_ok):
+def same_street(a, b):
+    """'Riemekestraße' == 'Riemekestrasse' == 'riemeke str.'"""
+    f = lambda s: re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", (s or "").lower().replace("ß", "ss"))
+                         .replace("strasse", "str").replace("str.", "str"))
+    return bool(a and b) and f(a) == f(b)
+
+
+def street_facade(q, outer, inner, shared=()):
+    """outward direction of the open facade (not a wall shared with a neighbour, >= 2 m long) that faces point q
+    (a point of the street): the nearest one whose normal points at q within 60 deg; None if no facade faces it
+    (a row of houses standing end-on to the street of its address)"""
+    q = np.asarray(q, float)
+    best = None
+    for r in outer:
+        for a, b in zip(r[:-1], r[1:]):
+            a, b = np.asarray(a, float), np.asarray(b, float)
+            e = b - a
+            L = float(np.hypot(*e))
+            if L < 2.0:
+                continue
+            mid = (a + b) / 2
+            if any(rowgeom_on_wall(mid, e / L, w) for w in shared):
+                continue
+            n = np.array([e[1], -e[0]]) / L
+            if inside_outline(np.array([mid[0] + 0.4 * n[0]]), np.array([mid[1] + 0.4 * n[1]]), outer, inner)[0]:
+                n = -n
+            t = min(1.0, max(0.0, float((q - a) @ e) / (L * L)))
+            v = q - (a + t * e)
+            d = float(np.hypot(*v))
+            if d < 1e-6 or float(n @ v) / d < 0.5:
+                continue
+            if best is None or d < best[0]:
+                best = (d, n)
+    return None if best is None else best[1]
+
+
+def rowgeom_on_wall(mid, u, w):
+    """is the outline edge through mid (direction u) the wall w shared with a neighbour?"""
+    a, b = np.asarray(w["a"], float), np.asarray(w["b"], float)
+    e = b - a
+    L = float(np.hypot(*e))
+    if L < 1e-6 or abs(float(u @ (e / L))) < 0.9:
+        return False
+    t = min(1.0, max(0.0, float((mid - a) @ e) / (L * L)))
+    return float(np.hypot(*(mid - (a + t * e)))) < 0.5
+
+
+def find_front(outer, inner, entrances, roads, street=None, shared=(), church=False):
+    """-> (compass bearing the front faces, how it was found) or (None, reason)
+    Order: the main entrance (churches, public buildings); the street of the address (addr:street) if it runs
+    within ADDR_STREET_M of the outline - the facade a driver sees, with the most windows (Riemekestr. 5: its
+    door is on the side, its four rows of windows face the street); another entrance; the nearest street."""
+    def nearest_road_point(kinds_ok, name=None):
         pts = []
-        for kind, line in roads:
-            if not kinds_ok(kind):
+        for kind, line, *nm_ in roads:
+            if not kinds_ok(kind) or (name and not same_street(name, nm_[0] if nm_ else None)):
                 continue
             line = np.asarray(line)
             for a, b in zip(line[:-1], line[1:]):
@@ -479,8 +531,18 @@ def find_front(outer, inner, entrances, roads):
     if road is None:
         road = nearest_road_point(lambda k: k not in NO_STREET)
         how = "nearest path"
-    ent = [e for e in entrances if e[0] == "main"] or [e for e in entrances if e[0] not in ("service", "emergency",
-                                                                                               "garage", "exit")]
+    main = [e for e in entrances if e[0] == "main"]
+    if main:
+        n = facade_normal(main[0][1], outer, inner)
+        if n is not None:
+            return bearing_of(n), "entrance (main)"
+    if street and not church:                                         # (a church's front is its portal)
+        own = nearest_road_point(lambda k: k not in NO_STREET, street)
+        if own is not None and own[1] <= ADDR_STREET_M:
+            n = street_facade(own[0], outer, inner, shared)
+            if n is not None:
+                return bearing_of(n), f"street of the address ({street}, {own[1]:.0f} m away)"
+    ent = [e for e in entrances if e[0] not in ("service", "emergency", "garage", "exit")]
     if ent:
         if len(ent) > 1 and road is not None and ent[0][0] != "main":
             ent.sort(key=lambda e: float(np.hypot(*(np.asarray(e[1]) - road[0]))))
@@ -841,9 +903,10 @@ def main():
     ll = lambda la, lo_: np.array(nm.to_utm32(la, lo_)) - org
     ents = [((e.get("tags", {}).get("entrance") or "door"), ll(e["lat"], e["lon"])) for e in osm["elements"]
             if e["type"] == "node" and "lat" in e and ("entrance" in e.get("tags", {}) or "door" in e.get("tags", {}))]
-    roads = [(e["tags"]["highway"], [ll(q["lat"], q["lon"]) for q in e["geometry"]]) for e in osm["elements"]
-             if e["type"] == "way" and "highway" in e.get("tags", {}) and e.get("geometry")]
-    front, front_how = find_front(outer, inner, ents, roads)
+    roads = [(e["tags"]["highway"], [ll(q["lat"], q["lon"]) for q in e["geometry"]], e["tags"].get("name"))
+             for e in osm["elements"] if e["type"] == "way" and "highway" in e.get("tags", {}) and e.get("geometry")]
+    front, front_how = find_front(outer, inner, ents, roads, tags.get("addr:street"), shared,
+                                  church=tags.get("building") in CHURCHES or tags.get("amenity") == "place_of_worship")
     def part_of_this(e):
         if "building:part" not in e.get("tags", {}):
             return False
