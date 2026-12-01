@@ -621,6 +621,13 @@ def put_source(b, src_b, src_path, mirror, row_dir):
 def fit_outline(b, min_rect):
     """put the model's main outer walls onto the OSM outline's rectangle (along and across) and its top onto the
     NRW cut-out's height: one scale + shift per axis. Returns what was done (dict) or why not (str)."""
+    try:                                                              # fit_place.py fitted it already (any outline,
+        j, _ = read_glb(b.src)                                        # height from the NRW mesh inside its own
+        fp = [(n.get("extras") or {}).get("fit_place") for n in j.get("nodes", [])]   # outline, not the cut-out's)
+        if any(isinstance(f, dict) and f.get("fit") for f in fp):
+            return "not fitted: fit_place.py already fitted it onto the OSM outline"
+    except (OSError, ValueError, AttributeError):
+        pass
     ol = b.info.get("outline") or {}
     rings = ol.get("outer_m") or []
     if len(rings) != 1 or ol.get("inner_m"):

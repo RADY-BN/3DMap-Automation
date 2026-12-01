@@ -74,6 +74,10 @@ Options
     --lowpoly-density 25    ordinary buildings (not > 600 m2 / 20 m): low poly at most 25 triangles per m2 of
                             outside surface (Schillerstrasse row: 4,100 middle, 6,600 end house); 0 = no cap
     --no-turn-snap          keep TRELLIS' own turn (no snap_turn.py; it can be run alone later, see its help)
+    --no-fit-place          no fit_place.py after snap_turn (turn checked against the photo's camera, size fitted
+                            onto the OSM outline)
+    --refit                 fit_place.py on models already made (no new TRELLIS run), then join / low poly again
+                            where it changed something, e.g. python mapgen_auto.py way/124554357 way/243530579 --refit
     --no-filler             a low garage / carport / gap in a row gets no plain block (filler.py) either
     --keep way/261754971    make these even if stands.py says they are no building of their own
                             (python stands.py --all lists what it says for every building)
@@ -851,6 +855,12 @@ def step_trellis(s, buildings, a, redo):
                 meta["turn_snap"]["total_deg"] = snap.get("turned_deg", 0.0)
                 if snap.get("turned_deg"):
                     notes.append(f"turned {snap['turned_deg']:+.1f} deg to the OSM walls")
+            fp = fit_place(s, b, a, wsl)
+            if fp:
+                meta["fit_place"] = {k: fp[k] for k in ("turn", "fit", "changed") if k in fp}
+                if fp.get("changed"):
+                    notes.append(f"fit_place: {fp.get('turn')}" + (", fitted onto the OSM outline"
+                                                                   if isinstance(fp.get("fit"), dict) else ""))
             return {"result": meta, "picture": photo.name, "quality": used,
                     **({"note": "; ".join(notes)} if notes else {})}
         each(need, "trellis", redo, work)
@@ -882,6 +892,76 @@ def turn_snap(s, b, a):
     if not r or not r.get("ok"):
         return None
     return r
+
+
+def fit_place(s, b, a, wsl=None):
+    """fit_place.py on a model: turned so the side TRELLIS saw in the photo faces the photo's camera (pictures made in
+    Blender, compared with DINO in TRELLIS' WSL env, else with the picture scores alone) and fitted onto the OSM
+    outline (size along / across, place, height from the NRW mesh inside its own outline). Returns its result
+    (dict) or None. A failure here never stops the building: the model just stays as it is."""
+    if a.no_fit_place or not (HERE / "fit_place.py").is_file():
+        if not a.no_fit_place:
+            log(f"  {b.name}: fit_place.py not found in {HERE} - turn / size not checked against the photo / outline")
+        return None
+    rep = b.work / "fit_place_report.json"
+    rep.unlink(missing_ok=True)
+    logf = b.logs / "fit_place.log"
+    base = [b.name, "--buildings", str(s.root)]
+    blender = s.blender if s.blender and Path(s.blender).exists() else None
+    bl = lambda extra: [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "fit_place.py", "--"] + base + extra
+    noise = ("Fra:", "INFO", "Read ", "Blender ", "Saved:", "Time:") + WSL_NOISE
+    code = 1
+    if blender and wsl is not None and not run(bl(["--render-only"]), logf, drop=noise):
+        py = " ".join(["python", "-B", shlex.quote(wsl_path(HERE / "fit_place.py")), shlex.quote(b.name),
+                       "--buildings", shlex.quote(wsl_path(s.root)), "--report", shlex.quote(wsl_path(rep))])
+        code = run(wsl.command(" && ".join(["export PYTHONUNBUFFERED=1", f"conda activate {shlex.quote(s.env)}", py])),
+                   logf, drop=noise)
+        if code:
+            log(f"  {b.name}: fit_place.py in WSL failed - comparing without DINO (see {logf})")
+    if code:
+        if blender:
+            cmd = bl(["--report", str(rep)])
+        elif s.python_with_numpy():
+            cmd = [sys.executable, "-B", str(HERE / "fit_place.py")] + base + ["--report", str(rep)]
+        else:
+            log(f"  {b.name}: no Blender and no Python with numpy - turn / size not checked")
+            return None
+        if run(cmd, logf, drop=noise):
+            log(f"  {b.name}: fit_place.py failed - see {logf}; the model stays as it is")
+            return None
+    r = read_json(rep, {}).get(b.name)
+    if not r or not r.get("ok"):
+        log(f"  {b.name}: fit_place.py: {(r or {}).get('message', 'no result')} - the model stays as it is")
+        return None
+    f = r.get("fit")
+    log(f"  {b.name}: turn: {r.get('turn')}; size: "
+        + (f"along x{f['scale_along']:.2f}, across x{f['scale_across']:.2f}, moved {f['shift_m'][0]:+.1f} / {f['shift_m'][1]:+.1f} m"
+           + (f", height x{f['height']['factor']:.2f}" if f.get("height") else "") if isinstance(f, dict) else str(f)))
+    return r
+
+
+def step_refit(s, buildings, a):
+    """--refit: fit_place.py on models already made; a row building it changed is joined again (new low poly)"""
+    need = [b for b in buildings if not b.failed and b.model.is_file()]
+    if not need:
+        return log("  nothing to do")
+    wsl = Wsl(s)
+    if not s.dry and not wsl.look():
+        log(f"  note: '{s.wsl} -l -v' gave no list - trying anyway")
+    try:
+        for b in need:
+            if s.dry:
+                log(f"  {b.name}: would run fit_place.py")
+                continue
+            r = fit_place(s, b, a, wsl)
+            if r and r.get("changed") and b.info().get("shared_walls"):
+                b.mark("join", False, note="fit_place.py changed the model (--refit): join again")
+                log(f"  {b.name}: changed - joined again and a new low poly in the next steps")
+            elif r and r.get("changed"):
+                log(f"  {b.name}: changed - its low poly was changed the same way")
+            b.write_summary()
+    finally:
+        wsl.close()
 
 
 def join_cmd(s, args):
@@ -1146,6 +1226,8 @@ def main():
     for k in ("prepare", "render", "qwen", "trellis", "join", "lowpoly"):
         ap.add_argument(f"--{k}-args", help=argparse.SUPPRESS if k in ("prepare", "render") else f"extra options for the {k} script")
     ap.add_argument("--no-turn-snap", action="store_true", help="keep TRELLIS' own turn (no snap_turn.py)")
+    ap.add_argument("--no-fit-place", action="store_true", help="no fit_place.py (photo-camera turn check, outline fit)")
+    ap.add_argument("--refit", action="store_true", help="fit_place.py on models already made, then join / low poly again")
     ap.add_argument("--no-filler", action="store_true",
                     help="no plain low block (filler.py) for a garage / gap in a row that gets no model of its own")
     ap.add_argument("--keep", nargs="+", default=[], metavar="WAY",
@@ -1224,6 +1306,9 @@ def main():
     for b in real:
         if not b.failed and not b.done("prepare") and not s.dry:
             b.failed = ("prepare", "no cut-out / picture yet")
+    if a.refit:
+        log(f"\n===== refit: turn (photo's camera) and size (OSM outline) of the models already made   {now()}")
+        step_refit(s, real, a)
     table = (("qwen", "step 2/5: qwen (ComfyUI cleans the picture)", step_qwen),
              ("trellis", "step 3/5: trellis (WSL, one picture -> model, placed on the cut-out)", step_trellis),
              ("join", "step 4/5: join (row houses: models meet at their shared walls)", step_join),
