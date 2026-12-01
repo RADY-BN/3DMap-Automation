@@ -85,9 +85,12 @@ def buildings_dir(given):
 def not_generated(folder):
     """mapgen_auto.py's note when it found this outline is no building of its own (stands.py), else None"""
     try:
-        pr = json.loads((folder / "work" / "status.json").read_text(encoding="utf-8")).get("prepare", {})
+        st = json.loads((folder / "work" / "status.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    if (st.get("filler") or {}).get("ok"):                  # a plain block stands there instead (filler.py)
+        return None
+    pr = st.get("prepare", {})
     note = pr.get("note") or ""
     return note if pr.get("ok") is False and "not generated" in note else None
 
@@ -194,12 +197,20 @@ def main():
     a = args()
     bdir = buildings_dir(a["buildings"])
     items = a["items"] or sorted(d.name for d in bdir.iterdir() if d.is_dir())
-    jobs = []
+    jobs, seen, missing = [], set(), []
     for it in items:
-        name, folder, glb = resolve(it, bdir, a["full"])
-        if glb is None:
+        try:
+            name, folder, glb = resolve(it, bdir, a["full"])
+        except SystemExit as ex:                    # not made yet / unknown: the others are still placed
+            log(f"  SKIPPED {ex}")
+            missing.append(it)
             continue
+        if glb is None or name in seen:             # (left out by mapgen_auto.py, or given twice)
+            continue
+        seen.add(name)
         jobs.append((name, folder, glb, placement(name, folder, glb)))
+    if missing:
+        log(f"  {len(missing)} given but not placed (not made yet?): {' '.join(missing)}")
     if not jobs:
         sys.exit("nothing to place")
 

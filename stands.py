@@ -18,7 +18,8 @@ Verdict (only for outlines OSM gives no identity: no name, address, shop, amenit
   low and small    height < 3.0 m and area < 60 m2                  garage, carport, shed, container, low roof
   annex            area <= 40 m2, <= 4.5 m deep, shares a wall with a building at least 2.5x its area and
                    at least 1 m higher                              canopy, balcony stack, conservatory, porch
-mapgen_auto.py --keep way/<id> makes one anyway.
+mapgen_auto.py --keep way/<id> makes one anyway. A low and small one that is a garage / carport in OSM or stands
+against a neighbour gets a plain low block instead (filler.py), so a row of houses has no hole.
 
     python stands.py way/261755009 way/261754960         measure, print the verdict, keep it in building.json
     python stands.py --all                               every building in the buildings folder
@@ -241,29 +242,45 @@ def measure(work, cache=None):
     return me
 
 
+FILL_KINDS = {"garage", "garages", "carport"}
+
+
 def verdict(tags, st):
     """(True, why) = make it; (False, why) = not a building of its own"""
+    kind, why = classify(tags, st)
+    return kind == "make", why
+
+
+def filler_wanted(tags, st, info):
+    """a plain low block instead (filler.py)? For an outline left out as low and small that is a garage / carport
+    in OSM or stands against a neighbour (a gap in a row of houses) - not for a free-standing shed or container"""
+    kind, _ = classify(tags, st)
+    return kind == "low" and ((tags.get("building") in FILL_KINDS) or bool(info.get("shared_walls")))
+
+
+def classify(tags, st):
+    """('make' | 'nothing' | 'low' | 'annex', why)"""
     if not st or st.get("height_m") is None:
-        return True, "no nDOM measure"
+        return "make", "no nDOM measure"
     kind = tags.get("building") or tags.get("building:part") or "yes"
     named = [k for k in IDENTITY if tags.get(k)] + ([f"building={kind}"] if kind in KINDS_KEPT else [])
     h, ar = st["height_m"], st.get("area_m2") or 0
     hh = f"{h:.1f} m high (nDOM, median {'>= %g m inside' % st['inset_m'] if st.get('inset_m') else 'of the outline'})"
     if h < NOTHING:
-        return False, f"nothing building-high stands there: {hh}"
+        return "nothing", f"nothing building-high stands there: {hh}"
     if named:
-        return True, f"{hh}; OSM gives it {named[0]}"
+        return "make", f"{hh}; OSM gives it {named[0]}"
     if h < LOW and ar < SMALL:
-        return False, f"too low and small for a model of its own: {hh}, {ar:.0f} m2 (garage, carport, shed, container)"
+        return "low", f"too low and small for a model of its own: {hh}, {ar:.0f} m2 (garage, carport, shed, container)"
     depth = st.get("short_side_m") or 99
     if ar <= ANNEX_AREA and depth <= ANNEX_DEPTH:
         for nb in st.get("neighbours") or []:
             nh = nb.get("height_m")
             if nh is not None and nb["area_m2"] >= ANNEX_BIGGER * ar and nh >= h + ANNEX_HIGHER:
-                return False, (f"a {depth:.1f} m deep strip on the wall of {nb['key']} ({ar:.0f} m2, {h:.1f} m high, "
+                return "annex", (f"a {depth:.1f} m deep strip on the wall of {nb['key']} ({ar:.0f} m2, {h:.1f} m high, "
                                f"that building {nh:.1f} m): canopy, balconies, porch or conservatory - part of it, "
                                f"not a building of its own")
-    return True, hh
+    return "make", hh
 
 
 def ensure(work, cache=None, refresh=False):

@@ -13,7 +13,9 @@ starts, so every program is loaded once):
   1 prepare   nrw_building.py: OSM outline + tags, the building cut out of the NRW 3D-Mesh (real size and place)
               stands.py: its real height above the terrain (NRW nDOM) - an outline with nothing building-high on
               it, a low small one (garage, container, low roof) or a strip on a taller building's wall (canopy,
-              balconies) is not made (--keep way/<id> makes it anyway)
+              balconies) is not made (--keep way/<id> makes it anyway); a low one that is a garage / carport
+              or stands against a neighbour gets a plain block instead (filler.py, ~20 triangles, door to the
+              street), so a row of houses has no hole
               render_views.py (Blender): 4 corner pictures of that cut-out, one is chosen           no GPU model
   2 qwen      ComfyUI is started, TRELLIS.2\qwen_views.py --redraw turns the chosen (blurry) picture into a sharp
               one: shape and layout kept, detail drawn new, the storeys kept (--storeys / --roof-storeys / --roof
@@ -72,6 +74,7 @@ Options
     --lowpoly-density 25    ordinary buildings (not > 600 m2 / 20 m): low poly at most 25 triangles per m2 of
                             outside surface (Schillerstrasse row: 4,100 middle, 6,600 end house); 0 = no cap
     --no-turn-snap          keep TRELLIS' own turn (no snap_turn.py; it can be run alone later, see its help)
+    --no-filler             a low garage / carport / gap in a row gets no plain block (filler.py) either
     --keep way/261754971    make these even if stands.py says they are no building of their own
                             (python stands.py --all lists what it says for every building)
     --keep-open             do not close ComfyUI / WSL afterwards
@@ -553,6 +556,34 @@ def nearest_view(meta, want):
     return min(meta["views"], key=lambda v: abs((v["bearing_deg"] - want + 180) % 360 - 180))
 
 
+def make_filler(s, b, again=False):
+    """filler.py in Blender: a plain low block for a garage / gap in a row that gets no model of its own.
+    Returns its report (work\\filler.json) or None"""
+    rep = read_json(b.work / "filler.json", {})
+    if rep.get("files") and b.lowpoly.is_file() and (b.status().get("filler") or {}).get("ok") and not again:
+        log(f"  {b.name}: plain block already there ({rep.get('roof_m')} m)")
+        return rep
+    if s.dry:
+        log(f"  {b.name}: would make a plain block (filler.py)")
+        return None
+    try:
+        s.need("blender")
+    except StepError as ex:
+        log(f"  {b.name}: no plain block ({ex})")
+        return None
+    t0 = time.time()
+    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "filler.py", "--",
+                str(b.dir)], b.logs / "filler.log", drop=("Blender ", "Read ", "INFO", "Draco", "MeshOptimizer"))
+    rep = read_json(b.work / "filler.json", {})
+    if code or not rep.get("files") or not b.lowpoly.is_file():
+        log(f"  {b.name}: the plain block failed - see {b.logs / 'filler.log'}")
+        b.mark("filler", False, time.time() - t0, note=f"failed - see {b.logs / 'filler.log'}")
+        return None
+    b.mark("filler", True, time.time() - t0, note=f"plain block {rep['roof_m']} m, {rep['triangles']} triangles, "
+                                                  f"{rep['door']}", roof_m=rep["roof_m"])
+    return rep
+
+
 def keep_it(a, key, name):
     """--keep: way/<id>, the bare id or the folder name"""
     for k in a.keep or ():
@@ -616,11 +647,20 @@ def step_prepare(s, targets, a, redo):
             except Exception as ex:                               # (no network / server): only the mesh test
                 log(f"  real height not measured ({ex}) - only the NRW mesh test was made")
             if st:
-                ok, why = stands.verdict((info.get("osm") or {}).get("tags", {}), st)
+                tags = (info.get("osm") or {}).get("tags", {})
+                ok, why = stands.verdict(tags, st)
                 kept = keep_it(a, key, b.name)
                 log(f"  stands: {why}" + ("  (--keep: made anyway)" if kept and not ok else ""))
                 if not ok and not kept:
+                    if not a.no_filler and stands.filler_wanted(tags, st, info):
+                        rep = make_filler(s, b, "prepare" in redo)
+                        if rep:
+                            raise StepError(f"{why} - not generated as a full model: a plain {rep['roof_m']} m block "
+                                            f"({rep['triangles']} triangles, {rep['door']}) stands there instead "
+                                            f"(filler.py; --keep {key} makes a full model)")
                     raise StepError(f"{why} - not generated (--keep {key} makes it anyway)")
+                if (b.status().get("filler") or {}).get("ok"):            # was a plain block, now a full model
+                    b.mark("filler", False, note="a full model is made now")
             if b.view() is None or "prepare" in redo:
                 s.need("blender")
                 cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "render_views.py",
@@ -1106,6 +1146,8 @@ def main():
     for k in ("prepare", "render", "qwen", "trellis", "join", "lowpoly"):
         ap.add_argument(f"--{k}-args", help=argparse.SUPPRESS if k in ("prepare", "render") else f"extra options for the {k} script")
     ap.add_argument("--no-turn-snap", action="store_true", help="keep TRELLIS' own turn (no snap_turn.py)")
+    ap.add_argument("--no-filler", action="store_true",
+                    help="no plain low block (filler.py) for a garage / gap in a row that gets no model of its own")
     ap.add_argument("--keep", nargs="+", default=[], metavar="WAY",
                     help="make these even if stands.py says they are no building of their own (way/<id>, id, name)")
     ap.add_argument("--lowpoly-density", type=float, default=25.0,
