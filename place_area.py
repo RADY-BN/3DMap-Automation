@@ -13,22 +13,27 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
     --no-outlines   no OSM outlines (thin lines on the ground, to check each building's place / size)
     --seed 1        another random choice of models / mirroring
     --buildings DIR default buildings\ next to this script
+    --boxes         garages / carports / sheds as plain boxes (default: their real LoD2 shape, garages.py)
 
 Scene: X east, Y north, Z up, metres; 0,0,0 = middle of the area's box at the area's median ground height (both
 stored as scene properties origin_utm32 / origin_height_dhhn2016). Collections: library (the models, hidden),
-buildings (one Empty per building = place / turn / scale, the shared model under it), unique, blocks (garages and
-buildings whose type has no model yet), OSM outlines. All copies of a model share ONE mesh (linked), so the file
+buildings (one Empty per building = place / turn / scale, the shared model under it), unique, blocks (garages,
+carports and sheds in their real LoD2 shape with garage doors - garages.py; boxes for buildings whose type has no
+model yet), OSM outlines. All copies of a model share ONE mesh (linked), so the file
 stays small and editing a model's mesh changes every copy.
 Also writes areas\<area>\placements.json (every building: model, UTM place, turn, scale, mirror) for the Unreal
 step.
 
-How a library model is placed: its own front (the photo side, buildings\<name>\<name>.json front.bearing_deg) is
-snapped to its outline's axes; the model's wall extents are measured at 0.5-3 m height (eaves do not count). The
-target building's front (census: main entrance, street of the address, ...) is snapped to its outline's axes the
-same way; the model is turned onto it and scaled along the facade / depth / height (limits: facade 0.5-2.0 for
+How a library model is placed: front and facade of the model's own building and of every target building are
+found the same way - row houses / pairs: the facade runs along the row (party walls = its sides), the front is the
+row side towards the census front (main entrance, street of the address) or, for a side entrance, the nearest
+street; other buildings: the census front snapped to the outline's axes (turned 90 deg when the model fits the
+outline far better that way: gable front vs eaves front). The model's wall extents are measured at 0.5-3 m height
+(eaves do not count); the model is turned onto the target and scaled along the facade / depth / height (limits: facade 0.5-2.0 for
 row houses, else 0.65-1.55; depth 0.65-1.55; height 0.75-1.35 of the source building's real height - a model made
 too tall or low is first brought to its own building's real height, with a warning). A row (pair, terrace) uses one model, every
-second house mirrored; other buildings mirror at random.
+second house mirrored; an end house is mirrored so the model's closing wall (where its source house was cut at a
+shared wall; lowpoly_fix.py's report) faces its neighbour, not the street; other buildings mirror at random.
 """
 import hashlib
 import json
@@ -42,6 +47,7 @@ import numpy as np
 from mathutils import Matrix
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 LIMITS = {"facade_row": (0.5, 2.0), "facade": (0.65, 1.55), "depth": (0.65, 1.55), "height": (0.75, 1.35)}
 BLOCK_COLOUR = (0.62, 0.62, 0.60, 1.0)
 
@@ -52,7 +58,7 @@ def log(*a):
 
 def args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None}
+    a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None, "boxes": False}
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -62,6 +68,8 @@ def args():
             a["full"] = True
         elif k == "--no-outlines":
             a["outlines"] = False
+        elif k == "--boxes":
+            a["boxes"] = True
         elif k == "--seed":
             a["seed"] = int(argv[i + 1]); i += 1
         elif k == "--buildings":
@@ -78,6 +86,13 @@ def args():
 
 def read_json(p):
     return json.loads(Path(p).read_text(encoding="utf-8"))
+
+
+def read_json_maybe(p):
+    try:
+        return read_json(p)
+    except (OSError, ValueError):
+        return None
 
 
 def h(text, seed):
@@ -97,6 +112,65 @@ def frame(front_deg, axis_deg):
     f = unit(front_deg)
     F = max(cands, key=lambda c: float(c @ f))
     return F, np.array([-F[1], F[0]])
+
+
+DRIVABLE = {"residential", "living_street", "tertiary", "secondary", "primary", "unclassified", "service",
+            "tertiary_link", "secondary_link", "primary_link", "trunk", "pedestrian"}
+
+
+def street_dir(f, streets):
+    """unit vector from the building's middle to the nearest street point (None if none within 80 m)"""
+    c = np.array([f["cx"], f["cy"]])
+    best = None
+    for s in streets:
+        if s["kind"] not in DRIVABLE:
+            continue
+        L = np.asarray(s["line"], float)
+        a, b = L[:-1], L[1:]
+        e = b - a
+        l2 = np.maximum((e * e).sum(1), 1e-9)
+        t = np.clip(((c - a) * e).sum(1) / l2, 0, 1)
+        q = a + e * t[:, None]
+        d = np.hypot(*(q - c).T)
+        i = int(np.argmin(d))
+        if d[i] < 80 and (best is None or d[i] < best[0]):
+            best = (float(d[i]), q[i])
+    if best is None or best[0] < 1e-6:
+        return None
+    v = best[1] - c
+    return v / np.linalg.norm(v)
+
+
+def turn_left(F):
+    return np.array([-F[1], F[0]])
+
+
+def frame_for(f, by, streets):
+    """(F front, P along the facade) of a building. Row houses / pairs: the facade runs along the row (the
+    party walls are its sides), the front is the side of the row towards the building's front / its street.
+    Others: the front (census) snapped to the outline's axes."""
+    u = unit(f["axis_deg"])
+    axes = [u, np.array([u[1], -u[0]])]
+    fd = f.get("front_deg")
+    nb = [by[n] for n in f.get("nbrs", []) if n in by and by[n]["type"] != "G"]
+    if f["type"][0] == "A" and nb:
+        v = np.zeros(2)
+        for n in nb:
+            d = np.array([n["cx"] - f["cx"], n["cy"] - f["cy"]])
+            d /= max(np.linalg.norm(d), 1e-9)
+            v += d if (v @ d) >= 0 else -d
+        P = max(axes, key=lambda a: abs(float(a @ v)))
+        F = turn_left(P) * -1                                          # one of the two sides of the row
+        s = unit(fd) if fd is not None else None
+        if s is None or abs(float(F @ s)) < 0.5:                       # side entrance: the street decides
+            s = street_dir(f, streets)
+        if s is not None and float(F @ s) < 0:
+            F = -F
+        return F, turn_left(F)
+    if fd is None:
+        s = street_dir(f, streets)
+        fd = float(np.degrees(np.arctan2(s[0], s[1]))) if s is not None else f["axis_deg"] + 90
+    return frame(fd, f["axis_deg"])
 
 
 def extents(xy, F, P):
@@ -203,11 +277,73 @@ def outline_mesh(name, items, E0, N0, into):
     return ob
 
 
+def build_garages(items, placements, models, unique_colours, by, cen, origin, into, seed):
+    """garages / carports / sheds in their LoD2 shape (garages.py), coloured like the house they stand against"""
+    import garages
+    import describe
+    E0, N0, H0 = origin
+    model_cols = {m["name"]: m.get("colours") for ms in models.values() for m in ms}
+    house_cols = {p["osm"]: model_cols.get(p.get("model")) for p in placements if p.get("kind") == "library"}
+    house_cols.update({k: v for k, v in unique_colours.items() if v})
+    tiles = {}
+
+    def lod2(f):
+        """the LoD2 building under the outline's middle (smallest footprint that holds it)"""
+        key = (int(f["cx"] // 1000), int(f["cy"] // 1000))
+        if key not in tiles:
+            try:
+                tiles[key] = describe.lod2_compact(key[0], key[1], HERE / "areas" / "_lod2")
+            except Exception as ex:                                      # noqa: BLE001  (no LoD2: boxes)
+                log(f"  LoD2 tile {key}: {ex}")
+                tiles[key] = []
+        x, y = f["cx"], f["cy"]
+        best = None
+        for b in tiles[key]:
+            for r in b["ground"]:
+                xs, ys = [q[0] for q in r], [q[1] for q in r]
+                if not (min(xs) <= x <= max(xs) and min(ys) <= y <= max(ys)):
+                    continue
+                P = np.array(r, float) - (x, y)                          # near 0: no float trouble
+                if garages.inside(0.0, 0.0, P):
+                    ar = abs(0.5 * float(P[:-1, 0] @ P[1:, 1] - P[1:, 0] @ P[:-1, 1]))
+                    if best is None or ar < best[0]:
+                        best = (ar, b)
+        return best[1] if best else None
+    out = []
+    for f in items:
+        b = lod2(f)
+        ring = [tuple(q) for q in max(b["ground"], key=len)] if b and b.get("ground") else [tuple(q) for q in f["outer"][0]]
+        if ring[0] != ring[-1]:
+            ring.append(ring[0])
+        shared, house = [], None
+        for n in f.get("nbrs", []):
+            g = by.get(n)
+            if g is None or g["type"] == "G":
+                continue
+            house = house or (n if house_cols.get(n) else None)
+            go = [np.array(q) for q in g["outer"][0]]
+            for i in range(len(ring) - 1):
+                mid = (np.array(ring[i]) + np.array(ring[i + 1])) / 2
+                if min(garages.seg_dist(mid, go[k], go[k + 1]) for k in range(len(go) - 1)) < 0.4:
+                    shared.append((ring[i], ring[i + 1]))
+        sd = street_dir(f, cen["streets"])
+        out.append({"osm": f["osm"], "kind": f["tags"].get("building", "garage"), "ring": ring,
+                    "zg": b["zg"] if b else (f.get("z_ground") if f.get("z_ground") is not None else H0),
+                    "height": f.get("h_top"), "roof_polys": b["roofs"] if b else None,
+                    "door_dir": None if sd is None else [float(sd[0]), float(sd[1])], "shared": shared, "house": house})
+    ob, rep = garages.build(out, origin, house_cols, into, seed)
+    log(f"  garages / carports / sheds: {len(out)} ({rep['lod2_shape']} in their LoD2 shape, {rep['box']} as boxes; "
+        f"roofs {rep['roofs']}), {rep['doors']} garage doors, {rep['side_doors']} side doors, {rep['windows']} "
+        f"windows, {rep['gutters']} gutters, {rep['downpipes']} downpipes, {rep['carports']} carports on posts; "
+        f"{rep['triangles']} triangles" + (f"; {rep['failed']} failed (left out)" if rep['failed'] else ""))
+
+
 def main():
     a = args()
     adir = HERE / "areas" / a["area"]
     bdir = a["buildings"] or (HERE / "buildings")
     cen, lib = read_json(adir / "census.json"), read_json(adir / "library.json")
+    by = {f["osm"]: f for f in cen["buildings"]}
     ring = cen["utm"][:-1]
     E0 = sum(p[0] for p in ring) / len(ring)
     N0 = sum(p[1] for p in ring) / len(ring)
@@ -251,24 +387,41 @@ def main():
         band = V[(V[:, 2] > 0.5) & (V[:, 2] < min(3.0, 0.5 * hm))]
         if len(band) < 10:
             band = V[V[:, 2] > 0.3]
-        fdeg = (info.get("front") or {}).get("bearing_deg")
-        adeg = (info.get("outline") or {}).get("long_side_bearing_deg")
-        if fdeg is None or adeg is None:
-            src = next((f for f in cen["buildings"] if f["osm"] == m["source"]), {})
-            fdeg = fdeg if fdeg is not None else src.get("front_deg") or 180.0
-            adeg = adeg if adeg is not None else src.get("axis_deg") or 0.0
-        F, P = frame(fdeg, adeg)
+        src = by.get(m["source"])
+        if src is not None:
+            F, P = frame_for(src, by, cen["streets"])
+        else:
+            F, P = frame((info.get("front") or {}).get("bearing_deg") or 180.0,
+                         (info.get("outline") or {}).get("long_side_bearing_deg") or 0.0)
         c, wm, dm = extents(band[:, :2], F, P)
         M = Matrix(((P[0], P[1], 0, -float(P @ c)), (-F[0], -F[1], 0, float(F @ c)), (0, 0, 1, 0), (0, 0, 0, 1)))
         # the real height of the source building (LoD2, else the NRW mesh): a model made too tall / low
         # (TRELLIS drew extra storeys, the height fit was refused) is brought to it first
-        src = next((f for f in cen["buildings"] if f["osm"] == m["source"]), {})
-        hs = src.get("h_top") or (info.get("nrw_mesh") or {}).get("height_m") or hm
+        hs = (src or {}).get("h_top") or (info.get("nrw_mesh") or {}).get("height_m") or hm
         fix = hs / hm
         if abs(fix - 1) > 0.15:
             bad.append(f"{m['model']} ({m['source']}): model {hm:.1f} m high, the real building {hs:.1f} m")
+        # closing walls (where the source house was cut at a shared wall, lowpoly_fix.py's report): on which side
+        # of the facade they are, so they can be turned towards the neighbour instead of the street end of a row
+        sides = set()
+        rep = read_json_maybe(bdir / nm / "work" / "lowpoly" / "fix_report.json")
+        for ob in (rep or {}).get("objects", []):
+            for cw in ob.get("closing_walls", []):
+                if cw.get("area_m2", 0) < 3 or "centre" not in cw:
+                    continue
+                v = np.array(cw["centre"][:2]) - c
+                if abs(float(v @ P)) > abs(float(v @ F)):
+                    sides.add(1 if float(v @ P) > 0 else -1)
+        try:
+            import garages
+            cols = garages.model_colours(obj)
+        except Exception as ex:                                          # noqa: BLE001
+            cols = None
+            log(f"  {m['model']}: colours not measured ({ex})")
         models.setdefault(m["type"], []).append({"model": m["model"], "name": nm, "obj": obj, "M": M, "w": wm,
-                                                 "d": dm, "h": hm, "h_src": hs, "source": m["source"]})
+                                                 "colours": cols,
+                                                 "d": dm, "h": hm, "h_src": hs, "source": m["source"],
+                                                 "closing": sides})
         log(f"  {m['model']:5} {nm}: facade {wm:.1f} m, depth {dm:.1f} m, height {hm:.1f} m "
             f"(real {hs:.1f} m), {len(obj.data.polygons)} faces")
     borrowed = dict(lib.get("borrowed") or {})
@@ -287,7 +440,7 @@ def main():
     mirror = {}
     for g, mem in groups.items():
         if len(mem) > 1:
-            F, P = frame(mem[0].get("front_deg") or 0.0, mem[0]["axis_deg"])
+            F, P = frame_for(mem[0], by, cen["streets"])
             mem = sorted(mem, key=lambda f: f["cx"] * P[0] + f["cy"] * P[1])
             first = h(g, a["seed"]) & 1
             for i, f in enumerate(mem):
@@ -295,7 +448,9 @@ def main():
         else:
             mirror[mem[0]["osm"]] = bool(h(g, a["seed"] + 7) & 1)
 
-    placements, blocks, outlines, clamped = [], [], [], [0, 0, 0]
+    placements, blocks, outlines, clamped, garage_items = [], [], [], [0, 0, 0], []
+    unique_colours = {}
+    turned = [0, 0]                                                    # cut side to the neighbour / nobody there
     uniques = {u["source"]: u for u in lib.get("uniques", [])}
     for f in cen["buildings"]:
         z = (f["z_ground"] if f.get("z_ground") is not None else H0) - H0
@@ -310,6 +465,11 @@ def main():
             if nm and glb.is_file():
                 pl = read_json(bdir / nm / f"{nm}.json")["place"]
                 obj = import_model(glb, c_uni, f"unique {nm}")
+                try:
+                    import garages
+                    unique_colours[f["osm"]] = garages.model_colours(obj)
+                except Exception:                                        # noqa: BLE001
+                    pass
                 root = bpy.data.objects.new(nm, None)
                 root.empty_display_size = 3
                 c_uni.objects.link(root)
@@ -322,6 +482,11 @@ def main():
                                        scale=[1, 1, 1], mirror=False))
                 continue
             log(f"  unique {f['osm']} not made yet - block")
+        if t == "G" and not a["boxes"]:
+            garage_items.append(f)
+            placements.append(dict(rec, kind="garage", model=None, utm=[f["cx"], f["cy"], z + H0],
+                                   building=f["tags"].get("building")))
+            continue
         ms = models_for(t) if t not in ("G", "U") else []
         if not ms:
             ht = f.get("h_top") or (2.6 if t == "G" else 3.0 * (int(float(f["tags"].get("building:levels", 2) or 2)) + 0.5))
@@ -330,13 +495,20 @@ def main():
             placements.append(dict(rec, kind="block", model=None, utm=[f["cx"], f["cy"], z + H0], height=round(ht, 2)))
             continue
         m = ms[h(f["group"], a["seed"]) % len(ms)]
-        fd = f.get("front_deg")
-        if fd is None:                                                 # no front known: one of the long sides
-            fd = (f["axis_deg"] + (90 if h(f["osm"], a["seed"]) & 1 else 270)) % 360
-        F, P = frame(fd, f["axis_deg"])
+        F, P = frame_for(f, by, cen["streets"])
         xy = np.array(f["outer"][0][:-1], float) - np.array([E0, N0])
         c, wt, dt = extents(xy, F, P)
-        lo, hi = LIMITS["facade_row" if (t[0] == "A" and f.get("row_n", 1) > 1) else "facade"]
+        row = t[0] == "A" and f.get("row_n", 1) > 1
+        if not row:                                                    # a free-standing building: if the model
+            F2 = P if (street_dir(f, cen["streets"]) is None                # fits far better turned by 90 deg
+                       or float(P @ street_dir(f, cen["streets"])) >= 0) else -P  # (gable vs eaves front), turn it
+            P2 = turn_left(F2)
+            c2, wt2, dt2 = extents(xy, F2, P2)
+            d1 = abs(math.log(wt / m["w"])) + abs(math.log(dt / m["d"]))
+            d2 = abs(math.log(wt2 / m["w"])) + abs(math.log(dt2 / m["d"]))
+            if d1 - d2 > 0.4:
+                F, P, c, wt, dt = F2, P2, c2, wt2, dt2
+        lo, hi = LIMITS["facade_row" if row else "facade"]
         raw = (wt / m["w"], dt / m["d"], (f.get("h_top") or m["h_src"]) / m["h_src"])
         sx = min(max(raw[0], lo), hi)
         sy = min(max(raw[1], LIMITS["depth"][0]), LIMITS["depth"][1])
@@ -345,6 +517,20 @@ def main():
             if abs(r - v) > 1e-6:
                 clamped[k] += 1
         mir = mirror.get(f["osm"], False)
+        if len(m["closing"]) == 1:                                     # the cut side towards the neighbour
+            nb = set()
+            for n in f.get("nbrs", []):
+                g = by.get(n)
+                if g is None or g["type"] == "G":
+                    continue
+                d = np.array([g["cx"] - f["cx"], g["cy"] - f["cy"]])
+                if abs(float(d @ P)) > abs(float(d @ F)):
+                    nb.add(1 if float(d @ P) > 0 else -1)
+            if len(nb) == 1:
+                mir = next(iter(m["closing"])) != next(iter(nb))
+                turned[0] += 1
+            elif not nb:
+                turned[1] += 1
         rot = math.atan2(P[1], P[0])
         root = bpy.data.objects.new(f"{f['osm'].replace('/', '_')} {m['model']}", None)
         root.empty_display_size = 1.5
@@ -364,9 +550,12 @@ def main():
                                scale=[round(sx, 4), round(sy, 4), round(sz, 4)], mirror=mir,
                                fit={"facade_m": round(wt, 2), "depth_m": round(dt, 2), "height_m": f.get("h_top")}))
         if f["osm"] == m["source"]:
-            log(f"  check {m['model']} on its own building: scale {sx:.2f} / {sy:.2f} / {sz:.2f} (about 1 expected)")
+            log(f"  check {m['model']} on its own building: facade x{sx:.2f}, depth x{sy:.2f}, height "
+                f"x{sz * m['h'] / m['h_src']:.2f} (about 1 expected)")
     if blocks:
-        block_mesh("blocks (garages, sheds, no model yet)", blocks, E0, N0, H0, c_blk)
+        block_mesh("blocks (no model yet)", blocks, E0, N0, H0, c_blk)
+    if garage_items:
+        build_garages(garage_items, placements, models, unique_colours, by, cen, (E0, N0, H0), c_blk, a["seed"])
     if a["outlines"]:
         outline_mesh("OSM outlines", outlines, E0, N0, coll("OSM outlines", top))
     lib_models = {m["name"]: {"model": m["model"], "type": t, "to_model_frame": [list(r) for r in m["M"]],
@@ -385,6 +574,8 @@ def main():
         f"{kinds.get('block', 0)} plain blocks -> {adir / 'placements.json'}")
     log(f"  at a scale limit: facade {clamped[0]}, depth {clamped[1]}, height {clamped[2]} (the model is then a bit "
         f"off the outline / height)")
+    log(f"  row houses: {turned[0]} with their cut (closing) wall turned to the neighbour; {turned[1]} stand alone with "
+        f"it showing (it has the house's own wall texture after lowpoly_fix.py)")
     for b in bad:
         log(f"  WARNING model height: {b} - brought to the real height (storeys squeezed); better make it again: "
             f"python mapgen_area.py {a['area']} --exclude <way> , then --steps generate")

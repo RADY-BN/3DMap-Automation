@@ -8,6 +8,8 @@ their own model.
     python mapgen_area.py dom --center 51.7186 8.7547 --size 1000          a square around a point, metres
     python mapgen_area.py lieth --models 12            sort the buildings (census) + pick 12 library models
     python mapgen_area.py lieth --steps generate       make those models (and the unique buildings): mapgen_auto.py
+    python mapgen_area.py lieth --style postwar        one building style for the whole area (kept for it); default:
+                                                       each building's era (describe.py: Zensus 2022), see mapgen_auto
     python mapgen_area.py lieth --models 20 --repick   more models later (the ones already made are kept)
     python mapgen_area.py --list                       the areas made so far
 
@@ -298,6 +300,7 @@ def lod2_read(path, box):
         if el.tag != B_ + "Building":
             continue
         pieces = [_piece(el)] + [_piece(p) for p in el.findall("bldg:consistsOfBuildingPart/bldg:BuildingPart", NS)]
+        bid = el.get(G_ + "id")                                       # (before clear(): it empties the attributes too)
         el.clear()
         rings = [r for p in pieces for r in p["rings"] if len(r) >= 4]
         if not rings:
@@ -309,7 +312,7 @@ def lod2_read(path, box):
         big = max(pieces, key=lambda p: sum(abs(poly_area(r)) for r in p["rings"]))
         zg = min(p["zg"] for p in pieces if p["zg"] is not None) if any(p["zg"] is not None for p in pieces) else None
         tops = [p["top"] for p in pieces if p["top"] is not None]
-        out.append({"id": el.get(G_ + "id"), "function": pieces[0]["function"] or big["function"],
+        out.append({"id": bid, "function": pieces[0]["function"] or big["function"],
                     "roof": big["roof"] or pieces[0]["roof"], "rings": rings,
                     "bbox": (min(xs), min(ys), max(xs), max(ys)),
                     "area": sum(abs(poly_area(r)) for r in rings), "zg": zg,
@@ -865,6 +868,9 @@ def main():
     ap.add_argument("--exclude", nargs="+", default=[], metavar="WAY", help="never pick these as a source")
     ap.add_argument("--no-unique", action="store_true", help="generate: library models only")
     ap.add_argument("--refresh", action="store_true", help="census: download OSM again")
+    ap.add_argument("--style", help="one building style for all models of the area (kept in area.json): de, oldtown, "
+                                    "rebuilt, postwar, late, modern, none, or a sentence; default (or --style auto): "
+                                    "each building's era from describe.py")
     ap.add_argument("--gen-args", default="", help='generate: extra options for mapgen_auto.py, e.g. "--quality high"')
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -910,6 +916,10 @@ def main():
                 area[other] = sorted(set(area.get(other, [])) - set(vals))
     n = a.models or area.get("models") or 12
     area["models"] = n
+    if a.style:
+        area["style"] = a.style
+    if area.get("style") == "auto":
+        area.pop("style")
     write_json(adir / "area.json", area)
     s, w, nn, e = area["box"]
     ux = [p[0] for p in area["utm"]]
@@ -950,7 +960,10 @@ def main():
     for small, into in lib.get("borrowed", {}).items():
         log(f"  {small} uses the models of {into} (fewer models than types)")
     ids = [m["source"] for m in lib["models"]] + ([] if a.no_unique else [u["source"] for u in lib["uniques"]])
-    cmd = [sys.executable, str(HERE / "mapgen_auto.py")] + ids + shlex.split(a.gen_args)
+    gen = shlex.split(a.gen_args)
+    if area.get("style") and "--style" not in gen:
+        gen += ["--style", area["style"]]
+    cmd = [sys.executable, str(HERE / "mapgen_auto.py")] + ids + gen
     log(f"\n  maps: {adir / 'census.svg'}  and  {adir / 'library.svg'}")
     if "generate" not in a.steps:
         log(f"  next: python mapgen_area.py {name} --steps generate      ({len(ids)} models, ~{len(ids) * 12 / 60:.0f} h)")

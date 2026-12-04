@@ -40,7 +40,9 @@ starts, so every program is loaded once):
   5 lowpoly   Blender: TRELLIS.2\blender_lowpoly.py makes the light version, at most --lowpoly-density
               triangles per m2 for ordinary buildings. Row houses: then row_join.py --phase cut stretches the
               low poly to 5 cm past each shared wall, cuts it exactly there and closes it with a wall made from
-              the cut's own outline (the uncut low poly stays in work\lowpoly\<name>_lowpoly_uncut.glb)
+              the cut's own outline (the uncut low poly stays in work\lowpoly\<name>_lowpoly_uncut.glb).
+              Last, lowpoly_fix.py gives those closing walls the house's own wall texture (not one grey / black
+              texel) and closes holes (see-through windows, gaps at the cut); --no-lowpoly-fix leaves it out
 
 Result per building, in buildings\<name>\  (name = way_<id>_<OSM name>, or --as dom for one building):
     <name>.glb             the model: metres, X east / Y up / -Z north, (0,0,0) = middle of the OSM outline on the
@@ -63,6 +65,15 @@ Options
                             and the low poly are then made again from that picture.
     --as dom                short name for the files (one building)
     --qwen clean            Qwen only cleans the picture and keeps the building as it is (default: redraw)
+    (facts)                 every Qwen prompt also gets facts about the building from open data (describe.py,
+                            saved in work\describe.json): the era of the houses around it (Zensus 2022), its
+                            width and depth, roof pitch, eaves and ridge height and which way the ridge runs (NRW
+                            LoD2); storeys from the eaves when OSM has none. --no-describe leaves them out
+    --style postwar         building style of the detail Qwen draws (redraw / faithful). Default: from the era
+                            (before 1919 oldtown, 1919-49 de, 1950s rebuilt, 1960s-70s postwar, 1980s-2000s late,
+                            2010+ modern; landmarks de). Or: de, oldtown, rebuilt, postwar, late, modern, none, or
+                            your own sentence in quotes. Pictures already drawn are kept: add --redo qwen to draw
+                            them again
     --qwen faithful         sharp like redraw, but Qwen invents nothing (no half-timbering, trims, balconies ...
                             the scan does not show). To compare with redraw, make them in another folder:
                             --root buildings_faithful (prepare runs again there, ~10 s per building)
@@ -746,15 +757,36 @@ def step_qwen(s, buildings, a, redo):
                 cmd.append("--faithful")
             info = b.info()
             tags, parts = (info.get("osm") or {}).get("tags", {}), info.get("osm_part_levels") or ()
+            # facts from open data (describe.py: era from Zensus 2022, roof pitch / eaves / ridge from NRW LoD2,
+            # size); the era also picks the style preset unless --style is given
+            d = {}
+            if not a.no_describe and "--describe" not in extra:
+                try:
+                    import describe
+                    d = describe.describe(info)
+                    write_json(b.work / "describe.json", d)
+                except Exception as ex:                              # noqa: BLE001  (no data: prompt as before)
+                    log(f"  {b.name}: no description ({ex})")
+            style = a.style or d.get("style")
+            if style and "--style" not in extra:
+                cmd += ["--style", style]
             st = [] if "--storeys" in extra else storey_args(tags, parts)
+            if d.get("roof_conflict") and "--roof" in st:            # OSM "flat" on a measured 65 deg roof
+                i = st.index("--roof")
+                del st[i:i + 2]
+            if not parts and "--storeys" not in st and "--storeys" not in extra and d.get("storeys_estimate"):
+                st = ["--storeys", str(d["storeys_estimate"])] + st      # no OSM levels: from the eaves height
+            if d.get("text"):
+                cmd += ["--describe", d["text"]]
             if "--hint" not in extra:
-                cmd += ["--hint", what_it_is(tags, len(info.get("shared_walls") or []), parts,
+                htags = {k: v for k, v in tags.items() if not (k == "roof:shape" and d.get("roof_conflict"))}
+                cmd += ["--hint", what_it_is(htags, len(info.get("shared_walls") or []), parts,
                                              storeys="--storeys" not in st)]
             cmd += st
             cmd += extra
             if b in draw:
                 log(f"  {b.name}: Qwen {dict(redraw='redraws', faithful='redraws (faithful)').get(a.qwen_mode, 'cleans')} "
-                    f"{pic.name}")
+                    f"{pic.name}" + (f"  (style {style}" + (f", era {d['era']}" if d.get("era") else "") + ")" if style else ""))
                 code = run(cmd, b.logs / "qwen.log", dry=s.dry, drop=("next, in WSL", "check that every building",
                                                                        "look at the views in"))
                 if not s.dry and (code or not b.clean_pic().is_file()):
@@ -1082,9 +1114,23 @@ def step_lowpoly(s, buildings, a, redo):
             raise StepError(f"Blender made no low poly (exit code {code}) - see {b.logs / 'lowpoly.log'}")
         os.replace(res, b.lowpoly)
         j = b.status().get("join", {})
+        note = None
         if j.get("ok") and j.get("phase") == "fit" and b.info().get("shared_walls"):
-            return cut_lowpoly(s, b)
+            note = cut_lowpoly(s, b)
+        if not a.no_lowpoly_fix:
+            fix_lowpoly(s, b)
+        return note
     each(need, "lowpoly", redo, work)
+
+
+def fix_lowpoly(s, b):
+    """lowpoly_fix.py: the closing walls of the row cut get the house's own wall texture (not one grey / black
+    texel), holes (see-through windows, gaps at the cut) are closed. A failure only leaves the low poly as it was."""
+    log(f"  {b.name}: closing walls in the own wall texture, holes closed (lowpoly_fix.py)")
+    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "lowpoly_fix.py", "--",
+                b.lowpoly], b.logs / "lowpoly_fix.log", dry=s.dry, drop=("Read ", "Blender ", "INFO", "| "))
+    if code and not s.dry:
+        log(f"  {b.name}: lowpoly_fix.py failed (exit code {code}) - see {b.logs / 'lowpoly_fix.log'}; low poly kept")
 
 
 def cut_lowpoly(s, b):
@@ -1294,6 +1340,12 @@ def main():
     ap.add_argument("--redo", nargs="+", choices=STEPS, default=[])
     ap.add_argument("--view", help="camera side: a compass bearing or n e s w ne se sw nw")
     ap.add_argument("--qwen", dest="qwen_mode", choices=["redraw", "faithful", "clean"], default="redraw")
+    ap.add_argument("--style", help="building style Qwen draws in (default: from the era, see describe.py): de, "
+                                    "oldtown, rebuilt, postwar, late, modern, none, or a sentence")
+    ap.add_argument("--no-lowpoly-fix", action="store_true",
+                    help="no lowpoly_fix.py after the low poly (closing walls in the own wall texture, holes closed)")
+    ap.add_argument("--no-describe", action="store_true",
+                    help="no facts from open data in the Qwen prompt (describe.py: era, roof pitch, heights, size)")
     ap.add_argument("--quality", default="auto", choices=["auto", "draft", "game", "high", "ultra"])
     ap.add_argument("--colours", choices=["real", "qwen"], default="real")
     ap.add_argument("--seed", type=int, default=42)
