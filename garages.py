@@ -57,6 +57,7 @@ EAVES, VERGE, ROOF_T = 0.30, 0.15, 0.14
 DOOR_DEPTH = 0.12
 TEX_N = 512
 Z = np.array([0.0, 0.0, 1.0])
+EXTRA = {}                  # more texture kinds: kind -> f(rng) -> (albedo(colour), height, (size_u, size_v)) (house.py)
 
 
 def stable(*parts):
@@ -322,8 +323,12 @@ def _pattern(kind):
         fine = _noise(TEX_N, rng, ((150, 1.0), (230, 0.8)))
         pits = (rng.random((TEX_N, TEX_N)) > (0.992 if kind == "plaster" else 0.985)).astype(float)
         k = 1.6 if kind == "plinth" else 1.0
-        f = 1 + k * (0.022 * big + 0.018 * mid + 0.030 * fine) - 0.10 * pits
-        h = k * (0.00035 * fine + 0.0002 * mid) - 0.0008 * pits
+        if kind == "plaster":                                          # render: even, fine grain (patches read
+            f = 1 + 0.010 * big + 0.010 * mid + 0.022 * fine - 0.06 * pits   # as dirt from the street)
+            h = 0.00025 * fine + 0.00012 * mid - 0.0005 * pits
+        else:
+            f = 1 + k * (0.022 * big + 0.018 * mid + 0.030 * fine) - 0.10 * pits
+            h = k * (0.00035 * fine + 0.0002 * mid) - 0.0008 * pits
         res = (lambda c, f=f: np.asarray(c)[None, None, :] * f[..., None], h, size)
     elif kind == "brick":
         rows, cols = 24, 8                                             # NF bricks 24 x 7.1 cm, 1.2 cm joints
@@ -361,11 +366,14 @@ def _pattern(kind):
         c = np.floor(u).astype(int)
         fu = u - c
         tid = r * cols + c
-        var = rng.normal(0, 0.06, rows * cols)[tid]
+        var = rng.normal(0, 0.07, rows * cols)[tid]
         wave = 0.5 + 0.5 * np.cos(2 * np.pi * (fu - 0.4))
         lock = np.minimum(fu, 1 - fu) < 0.03
-        h = 0.018 * (1 - fv) + 0.022 * wave - 0.008 * lock
-        shade = (0.88 + 0.16 * wave) * (1 - 0.45 * _sstep(fv, 0.80, 1.0)) * np.where(lock, 0.7, 1.0)
+        # the courses (lines along the eaves) must win over the waves, else a roof seen from the street reads as
+        # corrugated sheet: each tile's lower edge stands proud with a shadow under it, the wave is soft
+        h = 0.026 * (1 - fv) + 0.010 * wave - 0.005 * lock
+        shade = (0.93 + 0.08 * wave) * (1 - 0.55 * _sstep(fv, 0.72, 1.0)) * (1 + 0.10 * _sstep(fv, 0.0, 0.25)) * \
+            np.where(lock, 0.8, 1.0)
         weather = _noise(TEX_N, rng, ((6, 1.0), (40, 0.6)))
         f = shade * (1 + var + 0.04 * weather)
         res = (lambda c, f=f: np.asarray(c)[None, None, :] * f[..., None], h, size)
@@ -414,6 +422,8 @@ def _pattern(kind):
         knots = _noise(TEX_N, rng, ((5, 1.0),))
         f = 1 + 0.08 * grain + 0.04 * knots
         res = (lambda c, f=f: np.asarray(c)[None, None, :] * f[..., None], 0.0003 * grain, size)
+    elif kind in EXTRA:
+        res = EXTRA[kind](rng)
     elif kind.startswith("door_"):
         res = _door_pattern(kind[5:], rng)
     elif kind == "sidedoor":
@@ -733,8 +743,13 @@ def build_wall(B, ed, zb, prof, openings, mat):
     for s, f in zip(cuts[:-1], cuts[1:]):
         if f - s < 1e-4:
             continue
-        op = next((o for o in openings if o[0] <= s + 1e-6 and f <= o[1] + 1e-6), None)
-        pieces = [(zb, None)] if op is None else ([(zb, op[2])] if op[2] > zb + 0.01 else []) + [(op[3], None)]
+        ops = sorted((o for o in openings if o[0] <= s + 1e-6 and f <= o[1] + 1e-6), key=lambda o: o[2])
+        pieces, z = [], zb
+        for o in ops:                                                  # wall between openings above each other
+            if o[2] > z + 0.01:
+                pieces.append((z, o[2]))
+            z = max(z, o[3])
+        pieces.append((z, None))
         for zlo, ztop in pieces:
             if ztop is None:
                 inner = [(t, z) for t, z in prof if s + 1e-6 < t < f - 1e-6]
@@ -875,7 +890,9 @@ def build_slab_roof(B, roof, Q, shared, over_eaves, over_verge, thick, top_mat, 
                 continue
             ea, eb = T[i], T[j]
             nh = unit(np.array([eb[1] - ea[1], -(eb[0] - ea[0]), 0.0]))
-            B.face([ea, eb, eb - Z * thick, ea - Z * thick], fascia_mat, want=nh)
+            end_mat = ridge_mat if kinds[i] == "wall" and ridge_mat is not None else fascia_mat
+            B.face([ea, eb, eb - Z * thick, ea - Z * thick], end_mat, want=nh)   # (at a neighbour: flashing,
+                                                                                # not a white line over the roof)
             if kinds[i] == "eaves" and slope >= 8 and float(np.linalg.norm(eb - ea)) > 1.0:
                 eaves.append((ea, eb, nh))
                 if gutter_mat is not None:

@@ -14,6 +14,10 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
     --seed 1        another random choice of models / mirroring
     --buildings DIR default buildings\ next to this script
     --boxes         garages / carports / sheds as plain boxes (default: their real LoD2 shape, garages.py)
+    --procedural    every house built from its own LoD2 shape by rules (house.py: walls, windows, doors, roof,
+                    gutters - no TRELLIS model, no library), the unique buildings too; colours by row and by the
+                    era of the street (Zensus). Saves e.g. areas\lieth\lieth_procedural.blend
+    --keep-unique   with --procedural: the unique buildings keep their own (TRELLIS) model
 
 Scene: X east, Y north, Z up, metres; 0,0,0 = middle of the area's box at the area's median ground height (both
 stored as scene properties origin_utm32 / origin_height_dhhn2016). Collections: library (the models, hidden),
@@ -58,7 +62,8 @@ def log(*a):
 
 def args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None, "boxes": False}
+    a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None, "boxes": False,
+         "procedural": False, "keep_unique": False}
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -70,6 +75,10 @@ def args():
             a["outlines"] = False
         elif k == "--boxes":
             a["boxes"] = True
+        elif k == "--procedural":
+            a["procedural"] = True
+        elif k == "--keep-unique":
+            a["keep_unique"] = True
         elif k == "--seed":
             a["seed"] = int(argv[i + 1]); i += 1
         elif k == "--buildings":
@@ -338,6 +347,46 @@ def build_garages(items, placements, models, unique_colours, by, cen, origin, in
         f"{rep['triangles']} triangles" + (f"; {rep['failed']} failed (left out)" if rep['failed'] else ""))
 
 
+def build_procedural(items, placements, blocks, house_colours, cen, origin, into, seed):
+    """every building in items built by house.py from its LoD2 parts (one object each, in the scene frame)"""
+    import time
+    import describe
+    import house
+    E0, N0, H0 = origin
+    t0 = time.time()
+    keys = sorted({(int(f["cx"] // 1000), int(f["cy"] // 1000)) for f in cen["buildings"]})
+    lod2s = []
+    for e, n in keys:
+        try:
+            lod2s += describe.lod2_compact(e, n, HERE / "areas" / "_lod2")
+        except Exception as ex:                                          # noqa: BLE001  (no LoD2: OSM roofs)
+            log(f"  LoD2 tile {e} {n}: {ex}")
+    res, tot = house.build_area(items, cen["buildings"], lod2s, origin, into, seed, cache=HERE / "areas" / "_zensus",
+                                cen=cen, log=log)
+    for f in items:
+        rec = {"osm": f["osm"], "type": f["type"], "group": f["group"],
+               "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
+        r = res.get(f["osm"])
+        if r is None:                                                  # every part failed: a plain block
+            z = (f["z_ground"] if f.get("z_ground") is not None else H0) - H0
+            ht = min(max(f.get("h_top") or 6.0, 3.0), 60.0)
+            blocks.append((f["outer"][0], z, ht))
+            placements.append(dict(rec, kind="block", model=None, utm=[f["cx"], f["cy"], z + H0], height=round(ht, 2)))
+            continue
+        c = r["colours"]
+        house_colours[f["osm"]] = (tuple(c["wall"]), tuple(c["roof"]))
+        placements.append(dict(rec, kind="procedural", model=None, object=r["object"].name, utm=r["origin"],
+                               rot_z_deg=0.0, scale=[1, 1, 1], mirror=False, style=c["style"],
+                               colours={k: [round(x, 3) for x in v] for k, v in c.items() if k != "style"},
+                               lod2=r["lod2"], report=r["report"]))
+    log(f"  procedural houses: {tot['buildings']} in {time.time() - t0:.0f} s ({tot['parts']} LoD2 parts, "
+        f"{tot['synth']} without LoD2 - roof from OSM, {tot['failed']} failed -> blocks, {tot['failed_parts']} parts "
+        f"left out); {tot['windows']} windows, {tot['doors']} front doors, {tot['roof_windows']} roof windows, "
+        f"{tot['balconies']} balconies, {tot['chimneys']} chimneys, {tot['shops']} with shop windows; "
+        f"{tot['hidden_walls']} party walls left out (inside the neighbour); {tot['triangles']:,} triangles; "
+        f"{tot['lod2_without_osm']} LoD2 parts nearby have no OSM building (not built)")
+
+
 def main():
     a = args()
     adir = HERE / "areas" / a["area"]
@@ -368,7 +417,7 @@ def main():
     # ---- library models: import once, measure, snap their front
     suffix = ".glb" if a["full"] else "_lowpoly.glb"
     models, bad = {}, []
-    for m in lib["models"]:
+    for m in ([] if a["procedural"] else lib["models"]):
         nm = m.get("made")
         if not nm:
             log(f"  {m['model']}: not made yet - its buildings become blocks")
@@ -452,12 +501,16 @@ def main():
     unique_colours = {}
     turned = [0, 0]                                                    # cut side to the neighbour / nobody there
     uniques = {u["source"]: u for u in lib.get("uniques", [])}
+    proc_items = []
     for f in cen["buildings"]:
         z = (f["z_ground"] if f.get("z_ground") is not None else H0) - H0
         outlines.append((f["outer"][0], z))
         t = f["type"]
         rec = {"osm": f["osm"], "type": t, "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
+        if a["procedural"] and t != "G" and not (t == "U" and a["keep_unique"]):
+            proc_items.append(f)
+            continue
         if t == "U":
             u = uniques.get(f["osm"], {})
             nm = u.get("made")
@@ -552,6 +605,8 @@ def main():
         if f["osm"] == m["source"]:
             log(f"  check {m['model']} on its own building: facade x{sx:.2f}, depth x{sy:.2f}, height "
                 f"x{sz * m['h'] / m['h_src']:.2f} (about 1 expected)")
+    if proc_items:
+        build_procedural(proc_items, placements, blocks, unique_colours, cen, (E0, N0, H0), c_bld, a["seed"])
     if blocks:
         block_mesh("blocks (no model yet)", blocks, E0, N0, H0, c_blk)
     if garage_items:
@@ -566,12 +621,14 @@ def main():
            "frame": "X east, Y north, Z up, metres; library model: first to_model_frame (front -> -Y, facade along X, "
                     "centre 0), then scale (mirror = -x), then rot_z_deg about Z, then move to utm",
            "models": lib_models, "buildings": placements}
-    (adir / "placements.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+    pj = adir / ("placements_procedural.json" if a["procedural"] else "placements.json")
+    pj.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
     kinds = {}
     for p in placements:
         kinds[p["kind"]] = kinds.get(p["kind"], 0) + 1
-    log(f"placed: {kinds.get('library', 0)} with library models, {kinds.get('unique', 0)} unique, "
-        f"{kinds.get('block', 0)} plain blocks -> {adir / 'placements.json'}")
+    log(f"placed: {kinds.get('library', 0)} with library models, {kinds.get('procedural', 0)} procedural, "
+        f"{kinds.get('unique', 0)} unique, {kinds.get('garage', 0)} garages / carports / sheds, "
+        f"{kinds.get('block', 0)} plain blocks -> {pj}")
     log(f"  at a scale limit: facade {clamped[0]}, depth {clamped[1]}, height {clamped[2]} (the model is then a bit "
         f"off the outline / height)")
     log(f"  row houses: {turned[0]} with their cut (closing) wall turned to the neighbour; {turned[1]} stand alone with "
