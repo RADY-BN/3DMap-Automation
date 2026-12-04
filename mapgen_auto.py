@@ -4,6 +4,9 @@ mapgen_auto.py - OSM building -> finished 3D model, every program started and cl
     python mapgen_auto.py --check                      are all programs and folders where they should be?
     python mapgen_auto.py way/255378538                the Paderborn Dom, all steps
     python mapgen_auto.py way/255378538 way/37971666   several buildings (ids from openstreetmap.org)
+    python mapgen_auto.py 51.71866,8.75469             the building at this point (latitude,longitude; also
+                                                       "51.71866 8.75469"), several points work too
+    python mapgen_area.py lieth --bbox ...             a whole area (lat/lon box) with a few reused models
     python mapgen_auto.py --list                       the buildings made so far and how far each one is
     python nrw_building.py --find Rathaus              look up the id of a building by its name
 
@@ -90,6 +93,7 @@ ImageGen\ComfyUI_windows_portable; Blender in Program Files); other places: --tr
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -1204,13 +1208,83 @@ def report(buildings, steps):
     return bad
 
 
+def osm_building_at(lat, lon):
+    """way/<id> or relation/<id> of the OSM building at a point (openstreetmap.org API, no Overpass): the smallest
+    outline that contains it, else the nearest one within 5 m; None if there is none"""
+    d = 0.0003
+    url = (f"https://api.openstreetmap.org/api/0.6/map.json?bbox={lon - 1.6 * d:.7f},{lat - d:.7f},"
+           f"{lon + 1.6 * d:.7f},{lat + d:.7f}")
+    req = urllib.request.Request(url, headers={"User-Agent": "mapgen-automation/1.0 (Uni Paderborn research)"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        els = json.loads(r.read())["elements"]
+    kx, ky = 111320.0 * math.cos(math.radians(lat)), 111320.0              # local metres around the point
+    nodes = {e["id"]: ((e["lon"] - lon) * kx, (e["lat"] - lat) * ky) for e in els if e["type"] == "node"}
+    ways = {e["id"]: e for e in els if e["type"] == "way"}
+    cands = []
+    for e in els:
+        t = e.get("tags", {})
+        if "building" not in t:
+            continue
+        if e["type"] == "way":
+            rings = [e["nodes"]]
+        elif e["type"] == "relation" and t.get("type") == "multipolygon":
+            rings = [ways[m["ref"]]["nodes"] for m in e.get("members", [])
+                     if m["type"] == "way" and m.get("role") != "inner" and m["ref"] in ways]
+        else:
+            continue
+        for ids in rings:
+            if len(ids) < 4 or ids[0] != ids[-1] or not all(i in nodes for i in ids):
+                continue
+            pts = [nodes[i] for i in ids]
+            inside, dist, area = False, float("inf"), 0.0
+            for (x0, y0), (x1, y1) in zip(pts[:-1], pts[1:]):
+                if (y0 > 0) != (y1 > 0) and 0 < (x1 - x0) * (0 - y0) / (y1 - y0) + x0:
+                    inside = not inside
+                dx, dy = x1 - x0, y1 - y0
+                tt = max(0.0, min(1.0, -(x0 * dx + y0 * dy) / (dx * dx + dy * dy))) if dx or dy else 0.0
+                dist = min(dist, math.hypot(x0 + tt * dx, y0 + tt * dy))
+                area += x0 * y1 - x1 * y0
+            cands.append((0 if inside else 1, abs(area) / 2 if inside else dist, f"{e['type']}/{e['id']}"))
+    cands = [c for c in cands if c[0] == 0 or c[1] <= 5.0]
+    return min(cands)[2] if cands else None
+
+
+def resolve_points(targets):
+    """targets given as latitude,longitude (one word "51.7187,8.7547" or two "51.7187 8.7547") -> OSM ids"""
+    num = r"-?\d{1,3}\.\d+"
+    out, i = [], 0
+    while i < len(targets):
+        t = targets[i].strip()
+        m = re.fullmatch(rf"({num})\s*[,;]\s*({num})", t)
+        if m:
+            lat, lon, i = float(m.group(1)), float(m.group(2)), i + 1
+        elif re.fullmatch(num, t) and i + 1 < len(targets) and re.fullmatch(num, targets[i + 1].strip()):
+            lat, lon, i = float(t), float(targets[i + 1]), i + 2
+        else:
+            out.append(targets[i])
+            i += 1
+            continue
+        if abs(lat) < abs(lon):                                             # given as lon, lat
+            lat, lon = lon, lat
+        try:
+            key = osm_building_at(lat, lon)
+        except Exception as ex:                                             # noqa: BLE001
+            log(f"  {lat}, {lon}: openstreetmap.org did not answer ({ex})")
+            continue
+        log(f"  {lat}, {lon} -> {key or 'no building there'}")
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
 def main():
     try:
         sys.stdout.reconfigure(errors="replace")
     except AttributeError:
         pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("targets", nargs="*", help="way/<id> relation/<id> (openstreetmap.org), or names of buildings already made")
+    ap.add_argument("targets", nargs="*", help="way/<id> relation/<id> (openstreetmap.org), lat,lon of a point, "
+                                               "or names of buildings already made")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--all", action="store_true", help="every building in the buildings folder")
@@ -1271,7 +1345,7 @@ def main():
                 a.view = float(v) % 360
             except ValueError:
                 ap.error("--view: a number (compass bearing) or one of " + " ".join(COMPASS))
-    targets = list(a.targets)
+    targets = resolve_points(list(a.targets))
     if a.all:
         targets += [n for n in read_json(s.root / "index.json", {}).values() if n not in targets]
     if not targets:
