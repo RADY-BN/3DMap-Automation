@@ -15,9 +15,13 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
     --buildings DIR default buildings\ next to this script
     --boxes         garages / carports / sheds as plain boxes (default: their real LoD2 shape, garages.py)
     --procedural    every house built from its own LoD2 shape by rules (house.py: walls, windows, doors, roof,
-                    gutters - no TRELLIS model, no library), the unique buildings too; colours by row and by the
-                    era of the street (Zensus). Saves e.g. areas\lieth\lieth_procedural.blend
+                    gutters, terraces, balconies, dormers, solar modules - no TRELLIS model, no library), the
+                    unique buildings too; style by row and by the era of the street (Zensus); photo materials
+                    from textures\cc0 (cc0.py). Saves e.g. areas\lieth\lieth_procedural.blend
     --keep-unique   with --procedural: the unique buildings keep their own (TRELLIS) model
+    --no-weather    with --procedural: clean walls and roofs (no dirt, streaks, faded colour, moss - weather.py)
+    --palette-colours  with --procedural: colours from the era palette even when areas\<area>\mesh_colours.json
+                    (python mesh_colours.py <area>: real wall / roof colours measured on the NRW mesh) exists
 
 Scene: X east, Y north, Z up, metres; 0,0,0 = middle of the area's box at the area's median ground height (both
 stored as scene properties origin_utm32 / origin_height_dhhn2016). Collections: library (the models, hidden),
@@ -56,6 +60,10 @@ LIMITS = {"facade_row": (0.5, 2.0), "facade": (0.65, 1.55), "depth": (0.65, 1.55
 BLOCK_COLOUR = (0.62, 0.62, 0.60, 1.0)
 
 
+MESH_OFF = False                # --palette-colours: ignore areas\<area>\mesh_colours.json
+WEATHER = True                  # --no-weather: no weathering atlas (weather.py)
+
+
 def log(*a):
     print(*a, flush=True)
 
@@ -79,6 +87,12 @@ def args():
             a["procedural"] = True
         elif k == "--keep-unique":
             a["keep_unique"] = True
+        elif k == "--palette-colours":
+            global MESH_OFF
+            MESH_OFF = True
+        elif k == "--no-weather":
+            global WEATHER
+            WEATHER = False
         elif k == "--seed":
             a["seed"] = int(argv[i + 1]); i += 1
         elif k == "--buildings":
@@ -361,8 +375,11 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
             lod2s += describe.lod2_compact(e, n, HERE / "areas" / "_lod2")
         except Exception as ex:                                          # noqa: BLE001  (no LoD2: OSM roofs)
             log(f"  LoD2 tile {e} {n}: {ex}")
+    mc = HERE / "areas" / str(cen.get("area")) / "mesh_colours.json"   # real colours measured on the NRW mesh
+    measured = json.loads(mc.read_text(encoding="utf-8")) if mc.exists() and not MESH_OFF else None
+    log(f"  colours: {'measured on the NRW mesh (' + mc.name + ')' if measured else 'palette by era (no mesh_colours.json)'}")
     res, tot = house.build_area(items, cen["buildings"], lod2s, origin, into, seed, cache=HERE / "areas" / "_zensus",
-                                cen=cen, log=log)
+                                cen=cen, log=log, measured=measured, weathering=WEATHER)
     for f in items:
         rec = {"osm": f["osm"], "type": f["type"], "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
@@ -377,12 +394,17 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         house_colours[f["osm"]] = (tuple(c["wall"]), tuple(c["roof"]))
         placements.append(dict(rec, kind="procedural", model=None, object=r["object"].name, utm=r["origin"],
                                rot_z_deg=0.0, scale=[1, 1, 1], mirror=False, style=c["style"],
-                               colours={k: [round(x, 3) for x in v] for k, v in c.items() if k != "style"},
+                               colours={k: [round(x, 3) for x in v] for k, v in c.items()
+                                        if isinstance(v, tuple) and len(v) == 3 and all(isinstance(x, float) for x in v)},
+                               facade={k: c[k] for k in ("facade", "wall_kind", "roof_kind", "door", "canopy", "shutters", "terrace", "terrace_cover", "colour_source") if k in c},
                                lod2=r["lod2"], report=r["report"]))
     log(f"  procedural houses: {tot['buildings']} in {time.time() - t0:.0f} s ({tot['parts']} LoD2 parts, "
         f"{tot['synth']} without LoD2 - roof from OSM, {tot['failed']} failed -> blocks, {tot['failed_parts']} parts "
         f"left out); {tot['windows']} windows, {tot['doors']} front doors, {tot['roof_windows']} roof windows, "
-        f"{tot['balconies']} balconies, {tot['chimneys']} chimneys, {tot['shops']} with shop windows; "
+        f"{tot['balconies']} balconies, {tot.get('terraces', 0)} terraces ({tot.get('awnings', 0)} awnings, "
+        f"{tot.get('glassroof', 0)} glass roofs, {tot.get('pergola', 0)} pergolas, {tot.get('screens', 0)} privacy screens), "
+        f"{tot.get('dormers', 0)} dormers, {tot.get('pv_modules', 0)} solar modules, "
+        f"{tot['chimneys']} chimneys, {tot['shops']} with shop windows; "
         f"{tot['hidden_walls']} party walls left out (inside the neighbour); {tot['triangles']:,} triangles; "
         f"{tot['lod2_without_osm']} LoD2 parts nearby have no OSM building (not built)")
 

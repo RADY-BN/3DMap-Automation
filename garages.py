@@ -34,6 +34,8 @@ import bpy
 import bmesh
 import numpy as np
 
+import cc0
+
 PLASTER = [(0.86, 0.84, 0.78), (0.90, 0.88, 0.82), (0.82, 0.80, 0.74), (0.88, 0.84, 0.74), (0.80, 0.80, 0.80)]
 TILES = [(0.24, 0.24, 0.26), (0.42, 0.18, 0.13), (0.34, 0.22, 0.16)]
 SHED = [(0.45, 0.32, 0.20), (0.52, 0.50, 0.46), (0.47, 0.14, 0.11), (0.22, 0.30, 0.22)]
@@ -528,7 +530,10 @@ def hexc(c):
 
 
 def material(kind, colour, rough=0.85, metal=0.0, textured=True):
-    """material of a texture kind tinted with an sRGB colour (albedo + normal map), or a plain one"""
+    """material of a texture kind tinted with an sRGB colour (albedo + normal map), or a plain one; a kind cc0.py
+    has photos for (render, brick, tiles, wood, paving ...) gets the photo material"""
+    if textured and cc0.has(kind):
+        return cc0.material(kind, colour, f"cc0_{kind}_{hexc(colour)}", _image)[0]
     name = f"garage_{kind}_{hexc(colour)}"
     m = bpy.data.materials.get(name)
     if m is not None:
@@ -575,19 +580,27 @@ class Builder:
     def __init__(self):
         self.bm = bmesh.new()
         self.uv = self.bm.loops.layers.uv.new("UVMap")
-        self.mats, self.mi = [], {}
+        self.mats, self.mi, self.uvk = [], {}, []
 
-    def mat(self, kind, colour, rough=0.85, metal=0.0, textured=True):
-        key = (kind, hexc(colour), textured)
+    def mat(self, kind, colour, rough=0.85, metal=0.0, textured=True, material_=None):
+        """material index (one material per kind and colour); material_: a ready bpy material (key: its name)"""
+        key = (kind, hexc(colour), textured) if material_ is None else ("bpy", material_.name)
         if key not in self.mi:
             self.mi[key] = len(self.mats)
-            self.mats.append(material(kind, colour, rough, metal, textured) if textured else
-                             plain(f"garage_{kind}_{hexc(colour)}_plain", colour, rough, metal))
+            if material_ is not None:
+                self.mats.append(material_)
+                self.uvk.append((1.0, 1.0))
+            else:
+                self.mats.append(material(kind, colour, rough, metal, textured) if textured else
+                                 plain(f"garage_{kind}_{hexc(colour)}_plain", colour, rough, metal))
+                size = cc0.variant(kind, colour)[1] if textured and cc0.has(kind) else (2.0, 2.0)
+                self.uvk.append((2.0 / size[0], 2.0 / size[1]))         # uv in metres / 2 -> per texture
         return self.mi[key]
 
-    def face(self, pts, mat, want=None, uv=None):
+    def face(self, pts, mat, want=None, uv=None, metric=None):
         """a face; want: the direction it must face (the points are turned round if needed); uv: per point,
-        else metres / 2 (top view for flat faces, along the wall for upright ones)"""
+        else metres / 2 (top view for flat faces, along the wall for upright ones); uv in metres / 2 (metric:
+        default when uv is not given) is scaled to the material's texture size (photo materials)"""
         P = np.asarray(pts, float)
         keep = [0] + [i for i in range(1, len(P)) if np.linalg.norm(P[i] - P[i - 1]) > 1e-4]
         if len(keep) > 1 and np.linalg.norm(P[keep[-1]] - P[0]) < 1e-4:
@@ -607,11 +620,15 @@ class Builder:
             if uv is not None:
                 uv = uv[::-1]
         if uv is None:
+            metric = True if metric is None else metric
             if abs(n[2]) > 0.75:
                 uv = P[:, :2] * 0.5
             else:
                 s = unit(np.array([-n[1], n[0], 0.0]))
                 uv = np.stack([P @ s * 0.5, P[:, 2] * 0.5], 1)
+        if metric and mat < len(self.uvk) and self.uvk[mat] != (1.0, 1.0):
+            ku, kv = self.uvk[mat]
+            uv = [(float(t[0]) * ku, float(t[1]) * kv) for t in uv]
         try:
             f = self.bm.faces.new([self.bm.verts.new(tuple(map(float, p))) for p in P])
         except ValueError:
@@ -645,7 +662,7 @@ class Builder:
             j = (i + 1) % len(section)
             w = math.hypot(section[j][0] - section[i][0], section[j][1] - section[i][1])
             mid = s * ((section[i][0] + section[j][0]) / 2 - cs) + t * ((section[i][1] + section[j][1]) / 2 - ct)
-            self.face([r0[i], r0[j], r1[j], r1[i]], mat, want=mid,
+            self.face([r0[i], r0[j], r1[j], r1[i]], mat, want=mid, metric=True,
                       uv=[(0, per * 0.5), (0, (per + w) * 0.5), (L * 0.5, (per + w) * 0.5), (L * 0.5, per * 0.5)])
             per += w
         if caps:
@@ -881,7 +898,7 @@ def build_slab_roof(B, roof, Q, shared, over_eaves, over_verge, thick, top_mat, 
             uv = [(float(p @ s) * 0.5, (float(p @ t) - v0) * 0.5) for p in T]
         else:
             uv = None
-        B.face(T, top_mat(slope), want=Z, uv=uv)
+        B.face(T, top_mat(slope), want=Z, uv=uv, metric=True)
         B.face(T - Z * thick, soffit_mat, want=-Z)
         m_ = len(T)
         for i in range(m_):
