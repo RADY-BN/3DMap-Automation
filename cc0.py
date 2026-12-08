@@ -9,8 +9,9 @@ In Blender, garages.material() asks material(kind, colour) here first. A kind ha
 closest to the wanted colour is taken and its colour brought to it:
     tint    render / concrete: the photo's light and shade (detail) times the colour
     shift   brick / tiles / wood / paving: the photo as it is, its mean colour moved to the wanted one
-Each colour gets its own colour texture (packed into the .blend, written by the glTF export); normal and roughness
-maps are shared by all colours of a set. Every set says how many metres one texture covers (uv in metres:
+Since 2026-12-08 (garages.SHARED) a set is ONE material for every colour (shared_material): the colour is the
+mesh's tint attribute and the shader does the tint / shift; before, each colour got its own colour texture and
+material (material(), still used when SHARED is off). Normal and roughness maps are shared by all colours of a set. Every set says how many metres one texture covers (uv in metres:
 garages.Builder scales a face's UVs by that).
 Without textures\cc0 (or a kind not listed) garages.py's own (code-made) textures are used.
 """
@@ -76,7 +77,9 @@ KINDS = {
     "siding": ["WoodSiding008"], "decking": ["Planks019"],
     "paving_slab": ["PavingStones029"], "paving_lock": ["PavingStones071"], "paving_brick": ["PavingStones086"],
 }
-RES = {"color": 1024, "normal": 1024, "rough": 512}
+RES = {"color": 1024, "normal": 1024, "rough": 512}            # (as prepared on disk)
+LOAD_RES = 512          # 2026-12-08: colour + normal maps are scaled to this when used (lighter; 1-6 mm a pixel)
+ROUGH_MAPS = False      # False: one roughness value per set (the mean of its map) instead of the map
 ROUGH_MIN = {"RoofingTiles013A": 0.55, "RoofingTiles011A": 0.5, "RoofingTiles012A": 0.5, "RoofingTiles014A": 0.5,
              "RoofingTiles003": 0.45, "PavingStones029": 0.55, "PavingStones071": 0.55, "PavingStones086": 0.55}
 
@@ -225,13 +228,15 @@ def coloured(name, colour):
     return np.clip(base * gain[None, None, :], 0, 1)
 
 
-def _data_image(name, path):
+def _data_image(name, path, shrink=False):
     import bpy
     img = bpy.data.images.get(name)
     if img is None:
         img = bpy.data.images.load(str(path), check_existing=False)
         img.name = name
         img.colorspace_settings.is_data = True
+        if shrink:
+            _shrink(img)
         img.pack()
     return img
 
@@ -270,6 +275,118 @@ def material(kind, colour, name, make_image):
     nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
     m["cc0"] = sname
     return m, size
+
+
+def _lin1(v):
+    return ((v + 0.055) / 1.055) ** 2.4 if v > 0.04045 else v / 12.92
+
+
+HALF_LIN = _lin1(0.5)
+
+
+def shared_material(kind, colour, make_image):
+    """the photo material of kind for ALL colours (2026-12-08): the set is picked by the colour as before, the
+    colour itself comes from the mesh's tint attribute (garages.Builder.to_mesh):
+        tint    render / concrete: a grey detail image (the photo's light and shade d, stored as d / 2) x colour
+        shift   brick / tiles / wood / paving: the photo x colour / the set's mean colour (gain 0.35-2.6 as before)
+    Same result as coloured() (up to the sRGB curve), but one material and one image per set instead of one per
+    colour. -> material"""
+    import bpy
+    import garages
+    base = split(kind)[0]
+    sname, _ = variant(kind, colour)
+    name = f"cc0_{base}.{sname}_tint"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    m["kind"], m["cc0"], m["shared"] = base, sname, 1
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    size, mode, _, contrast = SETS[sname]
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.location = (-1150, 300)
+    if mode == "tint":
+        img = bpy.data.images.get(f"cc0_{sname}_detail")
+        if img is None:
+            L = lum(_source(sname))
+            L = 0.25 * (L[0::2, 0::2] + L[1::2, 0::2] + L[0::2, 1::2] + L[1::2, 1::2])
+            d = 1 + contrast * (L / max(float(L.mean()), 1e-3) - 1)
+            img = make_image(f"cc0_{sname}_detail", np.repeat(np.clip(d * 0.5, 0, 1)[..., None], 3, -1))
+        tex.image = img
+        nt.links.new(garages.tint_nodes(nt, tex.outputs["Color"], None, 1.0 / HALF_LIN), bsdf.inputs["Base Color"])
+    else:
+        img = bpy.data.images.get(f"cc0_{sname}_color")
+        if img is None:
+            img = bpy.data.images.load(str(DIR / sname / "color.jpg"), check_existing=False)
+            img.name = f"cc0_{sname}_color"
+            _shrink(img)
+            img.pack()
+        tex.image = img
+        mean = _source(sname).reshape(-1, 3).mean(0)
+        ml = np.array([_lin1(float(v)) for v in mean])
+        vc = nt.nodes.new("ShaderNodeVertexColor")
+        vc.layer_name = garages.TINT
+        vc.location = (-1150, 650)
+        div = nt.nodes.new("ShaderNodeVectorMath")                    # gain = colour / the set's mean (linear)
+        div.operation = "DIVIDE"
+        div.inputs[1].default_value = tuple(float(v) for v in np.maximum(ml, 1e-4))
+        div.location = (-900, 650)
+        nt.links.new(vc.outputs["Color"], div.inputs[0])
+        lo = nt.nodes.new("ShaderNodeVectorMath")
+        lo.operation = "MAXIMUM"
+        lo.inputs[1].default_value = (_lin1(0.35),) * 3
+        lo.location = (-700, 650)
+        nt.links.new(div.outputs["Vector"], lo.inputs[0])
+        hi = nt.nodes.new("ShaderNodeVectorMath")
+        hi.operation = "MINIMUM"
+        hi.inputs[1].default_value = (2.6 ** 2.2,) * 3
+        hi.location = (-500, 650)
+        nt.links.new(lo.outputs["Vector"], hi.inputs[0])
+        mul = nt.nodes.new("ShaderNodeMix")
+        mul.data_type, mul.blend_type = "RGBA", "MULTIPLY"
+        mul.inputs[0].default_value = 1.0
+        mul.clamp_result = True
+        mul.location = (-300, 500)
+        nt.links.new(tex.outputs["Color"], mul.inputs[6])
+        nt.links.new(hi.outputs["Vector"], mul.inputs[7])
+        nt.links.new(mul.outputs[2], bsdf.inputs["Base Color"])
+    if ROUGH_MAPS:
+        rt = nt.nodes.new("ShaderNodeTexImage")
+        rt.image = _data_image(f"cc0_{sname}_rough", DIR / sname / "rough.jpg")
+        rt.location = (-600, 0)
+        nt.links.new(rt.outputs["Color"], bsdf.inputs["Roughness"])
+    else:
+        bsdf.inputs["Roughness"].default_value = rough_mean(sname)
+    nx = nt.nodes.new("ShaderNodeTexImage")
+    nx.image = _data_image(f"cc0_{sname}_normal", DIR / sname / "normal.jpg", shrink=True)
+    nx.location = (-600, -300)
+    nm = nt.nodes.new("ShaderNodeNormalMap")
+    nm.location = (-300, -300)
+    nt.links.new(nx.outputs["Color"], nm.inputs["Color"])
+    nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    m.diffuse_color = (*[float(v) for v in ml], 1.0) if mode != "tint" else (0.6, 0.6, 0.6, 1.0)
+    return m
+
+
+def _shrink(img):
+    """scale an image down to LOAD_RES (the longer side) before it is packed"""
+    w, h = img.size
+    k = LOAD_RES / max(w, h)
+    if k < 1.0:
+        img.scale(max(1, int(round(w * k))), max(1, int(round(h * k))))
+
+
+_ROUGH = {}
+
+
+def rough_mean(sname):
+    """the mean roughness of a set (its map, as prepared: the floor ROUGH_MIN already in it)"""
+    if sname not in _ROUGH:
+        _ROUGH[sname] = float(_pixels(DIR / sname / "rough.jpg", 1).mean())
+    return _ROUGH[sname]
 
 
 if __name__ == "__main__":

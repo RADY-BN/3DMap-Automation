@@ -18,7 +18,8 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
                     gutters, terraces, balconies, dormers, solar modules - no TRELLIS model, no library), the
                     unique buildings too; style by row and by the era of the street (Zensus); photo materials
                     from textures\cc0 (cc0.py). Saves e.g. areas\lieth\lieth_procedural.blend
-    --keep-unique   with --procedural: the unique buildings keep their own (TRELLIS) model
+    --keep-unique   with --procedural: a unique building with a TRELLIS model (buildings\<way_id>_<name>\, made by
+                    mapgen_auto.py in any run) gets that model; the others are built procedurally too
     --no-weather    with --procedural: clean walls and roofs (no dirt, streaks, faded colour, moss - weather.py)
     --palette-colours  with --procedural: colours from the era palette even when areas\<area>\mesh_colours.json
                     (python mesh_colours.py <area>: real wall / roof colours measured on the NRW mesh) exists
@@ -413,6 +414,56 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         f"{tot['lod2_without_osm']} LoD2 parts nearby have no OSM building (not built)")
 
 
+def unique_model(f, uniques, bdir, suffix):
+    """the TRELLIS model folder of a building: library.json "made", else any buildings\\<way_id>_* folder with
+    <folder><suffix> and <folder>.json (mapgen_auto.py made it, maybe in another run) -> folder name or None"""
+    nm = uniques.get(f["osm"], {}).get("made")
+    cands = [nm] if nm else []
+    cands += sorted(d.name for d in bdir.glob(f["osm"].replace("/", "_") + "_*") if d.is_dir())
+    for c in cands:
+        if c and (bdir / c / f"{c}{suffix}").is_file() and (bdir / c / f"{c}.json").is_file():
+            return c
+    return None
+
+
+def fill_ground(cen, H0):
+    """buildings without a LoD2 match have no measured ground height (census z_ground None); they used to stand at
+    the area's median height H0 - metres too high or too low where the town slopes (inner ring: ground 105-133 m).
+    Now: inverse-distance mean of the ground of the LoD2 buildings around (the 6 nearest within 60 m), else the
+    census neighbours within 100 m, else H0. Sets f["z_ground"] (and f["z_ground_est"] = how) -> count"""
+    import describe
+    miss = [f for f in cen["buildings"] if f.get("z_ground") is None]
+    if not miss:
+        return 0
+    pts = []
+    for e, n in sorted({(int(f["cx"] // 1000), int(f["cy"] // 1000)) for f in miss}):
+        try:
+            for b in describe.lod2_compact(e, n, HERE / "areas" / "_lod2"):
+                R = np.asarray(b["ground"][0], float)[:, :2] if b.get("ground") else None
+                if R is not None and len(R) and b.get("zg") is not None:
+                    pts.append((*R.mean(0), float(b["zg"])))
+        except Exception as ex:                                          # noqa: BLE001
+            log(f"  LoD2 tile {e} {n}: {ex}")
+    P = np.asarray(pts, float).reshape(-1, 3)
+    known = np.asarray([(f["cx"], f["cy"], f["z_ground"]) for f in cen["buildings"]
+                        if f.get("z_ground") is not None], float).reshape(-1, 3)
+    for f in miss:
+        z, how = None, "median"
+        if len(P):
+            d = np.hypot(P[:, 0] - f["cx"], P[:, 1] - f["cy"])
+            k = np.argsort(d)[:6]
+            k = k[d[k] < 60.0]
+            if len(k):
+                w = 1.0 / (d[k] + 2.0) ** 2
+                z, how = float((w * P[k, 2]).sum() / w.sum()), "lod2 around"
+        if z is None and len(known):
+            d = np.hypot(known[:, 0] - f["cx"], known[:, 1] - f["cy"])
+            if (d < 100).any():
+                z, how = float(np.median(known[d < 100, 2])), "neighbours"
+        f["z_ground"], f["z_ground_est"] = (round(z, 2) if z is not None else H0), how
+    return len(miss)
+
+
 def main():
     a = args()
     adir = HERE / "areas" / a["area"]
@@ -434,6 +485,9 @@ def main():
     sc["origin_height_dhhn2016"] = H0
     sc["mapgen_area"] = a["area"]
     log(f"area {a['area']}: scene 0,0,0 = UTM32 {E0:.2f} E {N0:.2f} N, height {H0:.2f} m (X east, Y north, Z up)")
+    n_est = fill_ground(cen, H0)                                       # (after H0: the scene origin stays the same)
+    if n_est:
+        log(f"  ground height estimated for {n_est} buildings without LoD2 (from the LoD2 buildings around them)")
     top = coll(f"area {a['area']}")
     c_lib = coll("library (models)", top, hide=True)
     c_bld = coll("buildings", top)
@@ -534,12 +588,12 @@ def main():
         t = f["type"]
         rec = {"osm": f["osm"], "type": t, "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
-        if a["procedural"] and t != "G" and not (t == "U" and a["keep_unique"]):
-            proc_items.append(f)
-            continue
+        um = unique_model(f, uniques, bdir, suffix) if t == "U" else None
+        if a["procedural"] and t != "G" and not (t == "U" and a["keep_unique"] and um):
+            proc_items.append(f)                                       # (--keep-unique: a unique with a TRELLIS
+            continue                                                   #  model gets it, the others procedural)
         if t == "U":
-            u = uniques.get(f["osm"], {})
-            nm = u.get("made")
+            nm = um
             glb = bdir / str(nm) / f"{nm}{suffix}" if nm else None
             if nm and glb.is_file():
                 pl = read_json(bdir / nm / f"{nm}.json")["place"]
@@ -674,6 +728,13 @@ def main():
                     bpy.ops.view3d.view_all()
             except Exception:                                            # noqa: BLE001
                 pass
+    for scr in bpy.data.screens:                                       # Solid view: show each house's colours
+        for ar in scr.areas:                                           # (the tint attribute; the materials are
+            if ar.type == 'VIEW_3D':                                   # shared, so their own colour is plain grey)
+                for sp in ar.spaces:
+                    if sp.type == 'VIEW_3D':
+                        sp.shading.color_type = 'VERTEX'
+                        sp.clip_end = max(sp.clip_end, 20000.0)
     if a["save"]:
         bpy.ops.wm.save_as_mainfile(filepath=str(a["save"].resolve()))
         log(f"saved {a['save']}")

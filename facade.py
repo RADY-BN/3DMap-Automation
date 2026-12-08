@@ -202,6 +202,9 @@ def plan(L, role, htype, levels, rng, WIN, dw, entrances=(), mirror=False, margi
         bay = bay_for(L, htype, role)
         n_sec = len(entrances) if role == "front" and len(entrances) > 1 else max(1, int(round(L / rng.uniform(10.5, 13.5))))
         n_sec = max(1, min(n_sec, int(L // 9.0) or 1))
+        if levels <= 2 and not (role == "front" and len(entrances) > 1):
+            n_sec = 1                                                  # 1-2 storeys: one stairwell, one door
+            #                                                            (unless OSM has more entrances on it)
         edges = np.linspace(a, b, n_sec + 1)
         half = pick(LAYOUTS[("flats", role)], rng).split()            # from the middle outwards, the same in
         other = half if rng.random() < 0.75 else pick(LAYOUTS[("flats", role)], rng).split()   # every section

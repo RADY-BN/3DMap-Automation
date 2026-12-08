@@ -688,6 +688,8 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     if balc_rule == "none":
         want_balc = False
     house_like = not use or use.get("kind") in ("residential", "mixed")
+    garden_done = [getattr(B, "garden_doors", 0)]                      # garden doors of the building so far
+    #                                                                    (all its LoD2 parts: one Builder)
     st_wall = [bool(streets is not None and not shared[i] and edges[i].L >= 2.0 and street_facing(edges[i], streets))
                for i in range(n)]
     sf_walls = set()
@@ -845,6 +847,14 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     kind = "W3"                                        # no balcony here (use profile)
                 elif kind in ("T2", "TG") and fl < 1 and not house_like:
                     kind = "W3"                                        # no garden door on an office / shop
+                # glass doors to the garden (2026-12-08): only on the garden (back) wall and not where it faces a
+                # street; a 1-2 storey house gets one. (A set-back top storey keeps its doors to the roof terrace.)
+                if kind in ("T2", "TG") and fl < 1 and upper is None:
+                    if st_wall[i] or (i != i_back and i_back is not None) or (levels <= 2 and garden_done[0] >= 1):
+                        kind = "W3"
+                    else:
+                        garden_done[0] += 1
+                        B.garden_doors = garden_done[0]
                 if kind == "DOOR":
                     tcd = min(max(q["x"] / ed.L, (0.3 + dw / 2) / ed.L), 1 - (0.3 + dw / 2) / ed.L)
                     o = (tcd - dw / 2 / ed.L, tcd + dw / 2 / ed.L, zf, zf + dh, "DOOR")
@@ -1031,6 +1041,12 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                               (f["osm"], main, round(float(ed.a[0]), 2), round(float(ed.a[1]), 2), round(o[0], 4),
                                round(o[2], 2)))
                 rep["windows"] += 1
+                if kind in ("T2", "TG") and o[2] < zg + z0f + 0.3:            # a glass door to the garden
+                    rep["garden_doors"] = rep.get("garden_doors", 0) + 1
+                    if st_wall[i]:
+                        rep["garden_doors_street"] = rep.get("garden_doors_street", 0) + 1
+                    if i != i_back:
+                        rep["garden_doors_not_back"] = rep.get("garden_doors_not_back", 0) + 1
                 if kind == "T2" and o[2] > zg + z0f + 0.5:                  # a balcony in front of an upper door
                     balcony_doors.append((i, o, ed))
                 elif kind == "T1" and o[2] > zg + z0f + 0.5:                # French window: a railing across it
@@ -2175,7 +2191,7 @@ def has_shop(f):
 
 
 def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, log=print, colours=None, measured=None,
-               weathering=True):
+               weathering=True, atlas_dir=None):
     """every census building in items as a procedural house, one object each, into the collection
     items: census buildings to build; every: all census buildings (neighbours, garages); lod2s: LoD2 buildings of
     the tiles; origin: scene (E0, N0, H0); colours: {key: sRGB} given by hand (wins over the plan)
@@ -2286,10 +2302,8 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
         if atlas is not None:
             weather.assign(B, B.weather)
         me = bpy.data.meshes.new(f"house {osm}")
-        B.bm.to_mesh(me)
+        B.to_mesh(me)                                                  # shared materials + the tint attribute
         B.bm.free()
-        for m in B.mats:
-            me.materials.append(m)
         ob = bpy.data.objects.new(f"{osm.replace('/', '_')} procedural", me)
         ob.location = (bx - E0, by_ - N0, bh - H0)
         ob["osm"], ob["type"], ob["kind"] = osm, t, "procedural"
@@ -2313,9 +2327,16 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
                 tot[key] = tot.get(key, 0) + v
     tot["lod2_without_osm"] = len(rest)
     built = [r for r in res.values() if "object" in r]                # (not the absorbed ones)
-    if atlas is not None and built:
-        png = HERE / "areas" / str(cen.get("area")) / "weathering.png" if cen is not None and cen.get("area") else None
-        img = weather.image(atlas.paint(log), save=png)
+    hp.finish_frames(log)                                              # the window frame atlas
+    if atlas is not None and built:                                    # the weathering atlas: pages (UDIM tiles)
+        if atlas_dir is not None:
+            folder = Path(atlas_dir)
+        elif cen is not None and cen.get("area"):
+            folder = HERE / "areas" / str(cen.get("area"))
+        else:
+            import tempfile
+            folder = Path(tempfile.mkdtemp(prefix="weathering_"))
+        img = weather.image(weather.save_pages(atlas, folder, log=log))
         weather.normalize([r["object"] for r in built], atlas)
         mats = {m.name: m for r in built for m in r["object"].data.materials if m is not None}
         tot["weathered_materials"] = weather.hook(mats.values(), weather.node_group(img))
@@ -2373,8 +2394,10 @@ def main():
     for ob in list(bpy.data.objects):
         bpy.data.objects.remove(ob, do_unlink=True)
     mc = HERE / "areas" / area / "mesh_colours.json"                   # real colours (mesh_colours.py), if measured
-    res, tot = build_area([f], every, lod2s, (x, y, 0.0), bpy.context.scene.collection, seed,
+    import tempfile                                    # one house: its weathering pages go to a temporary folder
+    res, tot = build_area([f], every, lod2s, (x, y, 0.0), bpy.context.scene.collection, seed,   # (not the area's)
                           cache=HERE / "areas" / "_zensus", cen=cen, colours=given,
+                          atlas_dir=Path(tempfile.mkdtemp(prefix="weathering_")),
                           measured=json.loads(mc.read_text(encoding="utf-8")) if mc.exists() else None)
     if osm not in res:
         sys.exit(f"{osm}: could not be built (see above)")

@@ -569,6 +569,164 @@ def material(kind, colour, rough=0.85, metal=0.0, textured=True):
     return m
 
 
+# ----------------------------------------------------------------------------- shared materials (2026-12-08)
+# One material per texture kind (and photo set), shared by every house: the colour is not baked into the image any
+# more but stored on the mesh as the colour attribute TINT (linear RGB per face corner), and the material multiplies
+# its texture by it. Before: one material + one image per kind AND colour (Westernstrasse test, 278 buildings:
+# 1,489 materials, 1,551 images, 361 Mpx). SHARED = False brings back the old way.
+SHARED = True
+TINT = "tint"
+HALF_LIN = 0.21404114                                   # sRGB 0.5 in linear: a texture holds the albedo at grey 0.5
+# normal maps only where a surface is big enough to show them (roofs, walls, boards); doors, signs, awnings,
+# shutters, basement windows, solar modules ... go without (2026-12-08: lighter)
+NORMAL_KINDS = {"plaster", "plinth", "brick", "tiles", "gravel", "bitumen", "felt", "sheet", "boards", "wood"}
+_TINT_PAT = {}
+
+
+def _tint_pattern(kind):
+    """the shared texture of a code-made kind: rgb = its albedo at grey 0.5, alpha = 1 where the colour multiplies
+    it and 0 where a pixel keeps its own colour (glass, handles, joints) - or None when the kind is not a plain
+    multiple of the colour (then the old per-colour material is used for it)"""
+    if kind in _TINT_PAT:
+        return _TINT_PAT[kind]
+    alb = _pattern(kind)[0]
+    half = np.asarray(alb((0.5, 0.5, 0.5)), float)
+    tinted, fixed = np.ones(half.shape[:2], bool), np.ones(half.shape[:2], bool)
+    for c in ((0.8, 0.3, 0.2), (0.15, 0.55, 0.9), (0.95, 0.93, 0.9)):
+        c = np.asarray(c)
+        x = np.asarray(alb(c), float)
+        tinted &= np.abs(x - half * (c / 0.5)).max(-1) < 2e-3
+        fixed &= np.abs(x - half).max(-1) < 2e-3
+    odd = ~(tinted | fixed)
+    if odd.mean() > 0.005:                              # (a pattern that mixes the colour in another way)
+        _TINT_PAT[kind] = None
+        return None
+    rgba = np.ones(half.shape[:2] + (4,), np.float32)
+    rgba[..., :3] = np.clip(half, 0, 1)
+    rgba[..., 3] = tinted.astype(np.float32)            # odd pixels (< 0.5 %): keep their colour at grey 0.5
+    _TINT_PAT[kind] = rgba
+    return rgba
+
+
+def _rgba_packed(name, rgba):
+    """an RGBA image whose alpha is data (CHANNEL_PACKED: colour and alpha independent), packed"""
+    img = bpy.data.images.get(name)
+    if img is not None:
+        return img
+    h, w = rgba.shape[:2]
+    img = bpy.data.images.new(name, w, h, alpha=True)
+    img.alpha_mode = 'CHANNEL_PACKED'
+    img.pixels.foreach_set(np.clip(rgba, 0, 1).astype(np.float32).ravel())
+    img.pack()
+    return img
+
+
+def tint_nodes(nt, colour_socket, mask_socket=None, k=1.0 / HALF_LIN):
+    """shader nodes: colour x tint attribute x k (where mask_socket = 1; elsewhere the colour as it is), clamped
+    -> output socket"""
+    vc = nt.nodes.new("ShaderNodeVertexColor")
+    vc.layer_name = TINT
+    vc.location = (-900, 500)
+    mul = nt.nodes.new("ShaderNodeMix")
+    mul.data_type, mul.blend_type = "RGBA", "MULTIPLY"
+    mul.inputs[0].default_value = 1.0
+    mul.location = (-650, 500)
+    nt.links.new(colour_socket, mul.inputs[6])
+    nt.links.new(vc.outputs["Color"], mul.inputs[7])
+    sc = nt.nodes.new("ShaderNodeVectorMath")
+    sc.operation = "SCALE"
+    sc.inputs["Scale"].default_value = k
+    sc.location = (-450, 500)
+    nt.links.new(mul.outputs[2], sc.inputs[0])
+    out = nt.nodes.new("ShaderNodeMix")
+    out.data_type, out.blend_type = "RGBA", "MIX"
+    out.clamp_result = True
+    out.location = (-250, 500)
+    if mask_socket is None:
+        out.inputs[0].default_value = 1.0
+    else:
+        nt.links.new(mask_socket, out.inputs[0])
+    nt.links.new(colour_socket, out.inputs[6])
+    nt.links.new(sc.outputs["Vector"], out.inputs[7])
+    return out.outputs[2]
+
+
+def _new_material(name, kind):
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    m["kind"] = kind                                    # (weather.kind_of reads it)
+    m["shared"] = 1
+    return m, next(n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+
+
+def _tag(rough, metal):
+    return f"r{int(round(rough * 100)):02d}m{int(round(metal * 100)):02d}"
+
+
+def plain_shared(kind, rough=0.85, metal=0.0):
+    """a plain material whose colour is the tint attribute"""
+    name = f"garage_{kind}_{_tag(rough, metal)}_plain"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m, bsdf = _new_material(name, kind)
+    nt = m.node_tree
+    vc = nt.nodes.new("ShaderNodeVertexColor")
+    vc.layer_name = TINT
+    vc.location = (-400, 300)
+    nt.links.new(vc.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = rough
+    bsdf.inputs["Metallic"].default_value = metal
+    m.diffuse_color = (0.6, 0.6, 0.6, 1.0)
+    return m
+
+
+def textured_shared(kind, rough=0.85, metal=0.0):
+    """a code-made texture kind as one material for all colours (texture at grey 0.5 x tint), or None"""
+    rgba = _tint_pattern(kind)
+    if rgba is None:
+        return None
+    name = f"garage_{kind}_{_tag(rough, metal)}_tint"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    m, bsdf = _new_material(name, kind)
+    nt = m.node_tree
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = _rgba_packed(f"garage_{kind}_tint", rgba)
+    tex.location = (-1150, 300)
+    nt.links.new(tint_nodes(nt, tex.outputs["Color"], tex.outputs["Alpha"]), bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = rough
+    bsdf.inputs["Metallic"].default_value = metal
+    alb, h, size = _pattern(kind)
+    if kind in NORMAL_KINDS and np.ptp(h) > 1e-6:
+        nimg = bpy.data.images.get(f"garage_{kind}_normal") or \
+            _image(f"garage_{kind}_normal", _normal(h, *size), non_color=True)
+        ntex = nt.nodes.new("ShaderNodeTexImage")
+        ntex.image = nimg
+        ntex.location = (-600, -200)
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.location = (-300, -200)
+        nt.links.new(ntex.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+    m.diffuse_color = (0.6, 0.6, 0.6, 1.0)
+    return m
+
+
+def shared_material(kind, colour, rough=0.85, metal=0.0, textured=True):
+    """-> (material, tinted): the shared material of kind (photo set chosen by the colour, as before) and whether
+    the colour goes into the tint attribute; (the old per-colour material, False) when the kind cannot share"""
+    if not textured:
+        return plain_shared(kind, rough, metal), True
+    if cc0.has(kind):
+        return cc0.shared_material(kind, colour, _image), True
+    m = textured_shared(kind, rough, metal)
+    if m is not None:
+        return m, True
+    return material(kind, colour, rough, metal, textured), False
+
+
 def is_brick(c):
     """a house colour that is brick (Klinker): darker and warm"""
     return c is not None and float(np.asarray(c) @ (0.2126, 0.7152, 0.0722)) < 0.52 and c[0] - c[2] > 0.05
@@ -580,24 +738,68 @@ class Builder:
     def __init__(self):
         self.bm = bmesh.new()
         self.uv = self.bm.loops.layers.uv.new("UVMap")
-        self.mats, self.mi, self.uvk = [], {}, []
+        # mat() hands out a "virtual" index per (kind, colour): the faces carry it until to_mesh(), which turns it
+        # into the real (shared) material slot and writes the colour into the tint attribute
+        self.mats, self.slot, self.mi = [], {}, {}      # real materials (slots) / slot by name / key -> virtual
+        self.vreal, self.vcol, self.uvk, self.uvx = [], [], [], []
         self.kind_map = {}                      # e.g. {"brick": "brick.Bricks082A"}: the house's own brick / stone
 
-    def mat(self, kind, colour, rough=0.85, metal=0.0, textured=True, material_=None):
-        """material index (one material per kind and colour); material_: a ready bpy material (key: its name)"""
+    def _slot(self, m):
+        if m.name not in self.slot:
+            self.slot[m.name] = len(self.mats)
+            self.mats.append(m)
+        return self.slot[m.name]
+
+    def mat(self, kind, colour, rough=0.85, metal=0.0, textured=True, material_=None, tint=None, uvx=None):
+        """material index (one per kind and colour); material_: a ready bpy material (key: its name), tint: the
+        colour it multiplies by (shared materials), uvx: (u0, v0, su, sv) a face's 0..1 UVs are mapped into (atlas)"""
         kind = self.kind_map.get(kind, kind)
-        key = (kind, hexc(colour), textured) if material_ is None else ("bpy", material_.name)
+        key = (kind, hexc(colour), textured) if material_ is None else \
+            ("bpy", material_.name, None if tint is None else hexc(tint), uvx)
         if key not in self.mi:
-            self.mi[key] = len(self.mats)
+            self.mi[key] = len(self.vreal)
+            col, uvk = None, (1.0, 1.0)
             if material_ is not None:
-                self.mats.append(material_)
-                self.uvk.append((1.0, 1.0))
+                m, col = material_, tint
             else:
-                self.mats.append(material(kind, colour, rough, metal, textured) if textured else
-                                 plain(f"garage_{kind}_{hexc(colour)}_plain", colour, rough, metal))
+                if SHARED:
+                    m, tinted = shared_material(kind, colour, rough, metal, textured)
+                    col = colour if tinted else None
+                else:
+                    m = material(kind, colour, rough, metal, textured) if textured else \
+                        plain(f"garage_{kind}_{hexc(colour)}_plain", colour, rough, metal)
                 size = cc0.variant(kind, colour)[1] if textured and cc0.has(kind) else (2.0, 2.0)
-                self.uvk.append((2.0 / size[0], 2.0 / size[1]))         # uv in metres / 2 -> per texture
+                uvk = (2.0 / size[0], 2.0 / size[1])                   # uv in metres / 2 -> per texture
+            self.vreal.append(self._slot(m))
+            self.vcol.append(lin(col) if col is not None else (1.0, 1.0, 1.0))
+            self.uvk.append(uvk)
+            self.uvx.append(uvx)
         return self.mi[key]
+
+    def to_mesh(self, me):
+        """the mesh: virtual indices -> real material slots, the colours into the tint attribute (per face corner,
+        stored as 8-bit sRGB - .color takes linear values; white where a material does not use it)"""
+        self.bm.to_mesh(me)
+        n = len(me.polygons)
+        if n:
+            vi = np.empty(n, np.int32)
+            me.polygons.foreach_get("material_index", vi)
+            lt = np.empty(n, np.int32)
+            me.polygons.foreach_get("loop_total", lt)
+            ls = np.empty(n, np.int32)
+            me.polygons.foreach_get("loop_start", ls)
+            me.polygons.foreach_set("material_index", np.asarray(self.vreal, np.int32)[vi])
+            cols = np.ones((len(self.vcol), 4), np.float32)
+            cols[:, :3] = np.asarray(self.vcol, np.float32)
+            per_loop = np.empty((len(me.loops), 4), np.float32)
+            order = np.argsort(ls)
+            per_loop[:] = np.repeat(cols[vi[order]], lt[order], axis=0)
+            attr = me.color_attributes.new(TINT, 'BYTE_COLOR', 'CORNER')  # (8-bit sRGB: 4 bytes a corner, not 16)
+            attr.data.foreach_set("color", per_loop.ravel())
+            me.color_attributes.active_color = attr
+            me.color_attributes.render_color_index = me.color_attributes.active_color_index
+        for m in self.mats:
+            me.materials.append(m)
 
     def face(self, pts, mat, want=None, uv=None, metric=None):
         """a face; want: the direction it must face (the points are turned round if needed); uv: per point,
@@ -631,6 +833,9 @@ class Builder:
         if metric and mat < len(self.uvk) and self.uvk[mat] != (1.0, 1.0):
             ku, kv = self.uvk[mat]
             uv = [(float(t[0]) * ku, float(t[1]) * kv) for t in uv]
+        if mat < len(self.uvx) and self.uvx[mat] is not None:          # into an atlas cell (window frames)
+            u0, v0, su, sv = self.uvx[mat]
+            uv = [(u0 + float(t[0]) * su, v0 + float(t[1]) * sv) for t in uv]
         try:
             f = self.bm.faces.new([self.bm.verts.new(tuple(map(float, p))) for p in P])
         except ValueError:
@@ -1073,10 +1278,8 @@ def build(items, origin, house_colours, into, seed=0):
             rep["failed"] += 1
             print(f"  garage {it.get('osm')}: {ex}")
     me = bpy.data.meshes.new("garages")
-    B.bm.to_mesh(me)
+    B.to_mesh(me)
     B.bm.free()
-    for m in B.mats:
-        me.materials.append(m)
     rep["triangles"] = sum(len(p.vertices) - 2 for p in me.polygons)
     ob = bpy.data.objects.new("garages, carports, sheds (LoD2 shape)", me)
     into.objects.link(ob)

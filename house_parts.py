@@ -353,14 +353,18 @@ def shopglass_pattern(W, H, mullions, transom, door=False):
 
 
 def shop_kind(W, H, mullions, transom, door=False):
+    # 10 cm steps: the texture is stretched over the glass anyway, and fewer kinds keep the frame atlas small
+    W, H = round(W / 0.1) * 0.1, round(H / 0.1) * 0.1
     return register(f"shopglass_{W:.2f}x{H:.2f}_{mullions}_{transom:.2f}{'d' if door else ''}",
                     shopglass_pattern(W, H, mullions, transom, door))
 
 
-def sign_pattern(variant):
+def sign_pattern(variant, ink_kind=None):
     """a shop sign, 1 x 1 (UV across the sign): background in the sign colour, a row of block 'letters' in white /
-    near-black (no real names), sometimes a logo square and a thin border"""
+    near-black (no real names), sometimes a logo square and a thin border. ink_kind "light" / "dark": the letters'
+    colour fixed (the shared material: sign_kind picks it by the sign colour), else by the colour as before"""
     def make(rng):
+        rng = np.random.default_rng(g.stable(f"sign_{variant}") % (2 ** 32))   # the same letters for both inks
         V, U = g._grid(WN)
         letters = np.zeros_like(U, bool)
         n = int(rng.integers(4, 11))
@@ -386,10 +390,11 @@ def sign_pattern(variant):
 
         def alb(c, letters=letters, lg=lg, border=border):
             c = np.asarray(c, float)
-            ink = np.array((0.95, 0.95, 0.93)) if float(c @ (0.2126, 0.7152, 0.0722)) < 0.55 else np.array((0.08, 0.08, 0.09))
+            light = (float(c @ (0.2126, 0.7152, 0.0722)) < 0.55) if ink_kind is None else ink_kind == "light"
+            ink = np.array((0.95, 0.95, 0.93)) if light else np.array((0.08, 0.08, 0.09))
             out = np.broadcast_to(c, U.shape + (3,)).copy()
             out[letters | border] = ink
-            out[lg] = ink * 0.9 + c * 0.1
+            out[lg] = ink * 0.9 + (c * 0.1 if ink_kind is None else 0.05)       # (fixed: a plain multiple of c)
             return out
         return alb, 0.0, (1.0, 1.0)
     return make
@@ -398,6 +403,15 @@ def sign_pattern(variant):
 SIGN_VARIANTS = 10
 for _k in range(SIGN_VARIANTS):
     register(f"sign_{_k}", sign_pattern(_k))
+    register(f"sign_{_k}_light", sign_pattern(_k, "light"))
+    register(f"sign_{_k}_dark", sign_pattern(_k, "dark"))
+
+
+def sign_kind(k, colour):
+    """the sign texture kind of variant k for a sign colour: light letters on a dark sign, dark ones on a light"""
+    if not g.SHARED:
+        return f"sign_{k}"
+    return f"sign_{k}_{'light' if float(np.asarray(colour, float) @ (0.2126, 0.7152, 0.0722)) < 0.55 else 'dark'}"
 register("klapp", klapp_pattern)
 register("pv", pv_pattern)
 register("grate", grate_pattern)
@@ -594,6 +608,104 @@ def interior_material():
     return m
 
 
+# ----------------------------------------------------------------------------- window frame atlas (2026-12-08)
+# All window / shop window frames in one atlas (cells of FA_CELL px, FA_GRID x FA_GRID per page) and ONE material
+# per page; the frame colour comes from the mesh's tint attribute. Alpha codes the cell: 0 glass (cut out), 0.75 a
+# pixel that keeps its own colour (handles), 1 frame (x tint). Before: one material + image per kind and colour
+# (Westernstrasse test: 1,011 window frame materials).
+FA_CELL, FA_GRID = 128, 32
+_FA = {"kinds": {}, "pages": []}
+
+
+def _frame_cell(kind):
+    if kind in _FA["kinds"]:
+        return _FA["kinds"][kind]
+    alb = g._pattern(kind)[0]
+    half = np.asarray(alb((0.5, 0.5, 0.5)), float)[:WN, :WN]
+    glass = getattr(alb, "glass", None)                                # (basement windows: nothing cut out)
+    glass = np.zeros(half.shape[:2], bool) if glass is None else glass[:WN, :WN]
+    c1 = np.array((0.8, 0.3, 0.2))
+    x1 = np.asarray(alb(c1), float)[:WN, :WN]
+    tinted = (np.abs(x1 - half * (c1 / 0.5)).max(-1) < 2e-3) & ~glass
+    rgba = np.zeros((WN, WN, 4), np.float32)
+    rgba[..., :3] = np.clip(half, 0, 1)
+    rgba[..., 3] = np.where(glass, 0.0, np.where(tinted, 1.0, 0.75))
+    k = WN // FA_CELL
+    if k > 1:
+        rgba = rgba.reshape(FA_CELL, k, FA_CELL, k, 4).mean((1, 3))
+    n = len(_FA["kinds"])
+    page, idx = divmod(n, FA_GRID * FA_GRID)
+    col, row = idx % FA_GRID, idx // FA_GRID
+    if page == len(_FA["pages"]):
+        _FA["pages"].append(np.zeros((FA_GRID * FA_CELL, FA_GRID * FA_CELL, 4), np.uint8))
+    _FA["pages"][page][row * FA_CELL:(row + 1) * FA_CELL, col * FA_CELL:(col + 1) * FA_CELL] = \
+        np.clip(rgba * 255 + 0.5, 0, 255).astype(np.uint8)
+    _FA["kinds"][kind] = (page, col, row)
+    return _FA["kinds"][kind]
+
+
+def frame_atlas_material(page):
+    name = f"winframe_atlas_{page}"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    size = FA_GRID * FA_CELL
+    img = bpy.data.images.get(name) or bpy.data.images.new(name, size, size, alpha=True)
+    img.alpha_mode = 'CHANNEL_PACKED'
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    m["kind"], m["shared"] = "winframe", 1
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    tex.location = (-1150, 300)
+    gt = nt.nodes.new("ShaderNodeMath")
+    gt.operation = 'GREATER_THAN'
+    gt.inputs[1].default_value = 0.875
+    gt.location = (-900, 150)
+    nt.links.new(tex.outputs["Alpha"], gt.inputs[0])
+    nt.links.new(g.tint_nodes(nt, tex.outputs["Color"], gt.outputs[0]), bsdf.inputs["Base Color"])
+    rnd = nt.nodes.new("ShaderNodeMath")
+    rnd.operation = 'ROUND'
+    rnd.location = (-400, 0)
+    nt.links.new(tex.outputs["Alpha"], rnd.inputs[0])
+    nt.links.new(rnd.outputs[0], bsdf.inputs["Alpha"])
+    bsdf.inputs["Roughness"].default_value = 0.35
+    for attr, val in (("blend_method", 'CLIP'), ("surface_render_method", 'DITHERED')):
+        if hasattr(m, attr):
+            try:
+                setattr(m, attr, val)
+            except (TypeError, ValueError):
+                pass
+    m.diffuse_color = (0.8, 0.8, 0.8, 1.0)
+    return m
+
+
+def frame_mat(B, kind, colour):
+    """the material index of a window frame of kind in colour: the shared atlas (g.SHARED) or the old material"""
+    if not g.SHARED:
+        return B.mat("bpy", colour, material_=window_frame(kind, colour))
+    page, col, row = _frame_cell(kind)
+    e = 0.5 / FA_CELL
+    uvx = ((col + e) / FA_GRID, (row + e) / FA_GRID, (1 - 2 * e) / FA_GRID, (1 - 2 * e) / FA_GRID)
+    return B.mat("bpy", colour, material_=frame_atlas_material(page), tint=colour, uvx=uvx)
+
+
+def finish_frames(log=print):
+    """write the frame atlas pages into their images (after every house is built) and pack them"""
+    for page, arr in enumerate(_FA["pages"]):
+        img = bpy.data.images.get(f"winframe_atlas_{page}")
+        if img is None:
+            continue
+        img.pixels.foreach_set((arr.astype(np.float32) / 255.0).ravel())
+        img.pack()
+    if _FA["pages"]:
+        log(f"  window frame atlas: {len(_FA['kinds'])} frame kinds on {len(_FA['pages'])} page(s) of "
+            f"{FA_GRID * FA_CELL} px")
+
+
 def window_frame(kind, colour):
     """the window's frame, casements, bars and handles with the glass cut out (glTF alphaMode MASK)"""
     name = f"winframe_{kind}_{g.hexc(colour)}"
@@ -630,7 +742,7 @@ def window_frame(kind, colour):
 def glazed(B, ed, o, depth, zb, wall_mat, kind, frame_c, sill_mat, key):
     """a window: reveals (+ sill), the cut-out frame at depth, one view inside 1.5 cm behind it (key: what picks
     the tile - the same window gets the same view every run)"""
-    fm = B.mat("bpy", frame_c, material_=window_frame(kind, frame_c))
+    fm = frame_mat(B, kind, frame_c)
     g.build_opening(B, ed, o[:4], depth, zb, wall_mat, fm, sill_mat)
     im = B.mat("bpy", (0, 0, 0), material_=interior_material())
     r = np.random.default_rng(g.stable(*key) % (2 ** 32))
@@ -653,7 +765,8 @@ def basement_window(B, ed, o, zg, bs, wall_mat, mats, out=0.025):
     t0, t1, z0, z1 = o[:4]
     W, H = (t1 - t0) * ed.L, z1 - z0
     kind = cellar_kind(round(W / 0.05) * 0.05, round(H / 0.05) * 0.05, bs["glass"])
-    pm = B.mat(kind, bs["frame"] if bs["glass"] != "blocks" else (0.70, 0.70, 0.67), 0.35)
+    fc = bs["frame"] if bs["glass"] != "blocks" else (0.70, 0.70, 0.67)
+    pm = frame_mat(B, kind, fc) if g.SHARED else B.mat(kind, fc, 0.35)     # (shared: in the frame atlas, opaque)
     well = bs["type"] == "well"
     g.build_opening(B, ed, o[:4], 0.10, zg, wall_mat, pm, None if well else mats["concrete"])
     if bs.get("bars"):                                                 # Kellergitter: bars with a rail top and foot
@@ -1208,7 +1321,7 @@ def shop_interior_material():
 
 def shop_glazed(B, ed, o, depth, zb, wall_mat, kind, frame_c, cat, key):
     """a shop window / door: reveals, the cut-out frame at depth, a view into the shop (cat) behind it"""
-    fm = B.mat("bpy", frame_c, material_=window_frame(kind, frame_c))
+    fm = frame_mat(B, kind, frame_c)
     g.build_opening(B, ed, o[:4], depth, zb, wall_mat, fm, None)
     im = B.mat("bpy", (0, 0, 0), material_=shop_interior_material())
     r = np.random.default_rng(g.stable(*key) % (2 ** 32))
@@ -1267,7 +1380,7 @@ def shop_dress(B, ed, ta, tb, z_glass, z_band, u, zg, mats, rng, rep, seating=0,
         w = min(L - 0.3, max(1.2, L * float(rng.uniform(0.55, 0.95))), float(rng.uniform(4.0, 8.0)))
         tc = (ta + tb) / 2 if t_door is None else min(max(t_door, ta + w / 2 / ed.L + 0.1 / ed.L), tb - w / 2 / ed.L - 0.1 / ed.L)
         c = ed.P(tc, zc, 0.06)
-        sm = B.mat(f"sign_{u['sign_k']}", u["sign"], 0.4)
+        sm = B.mat(sign_kind(u['sign_k'], u["sign"]), u["sign"], 0.4)
         bm = B.mat("alu", (0.15, 0.15, 0.16), 0.5, 0.3, textured=False)
         B.box(c, ed.u * (w / 2), ed.nout * 0.06, Z * (h / 2), bm, skip=((1, -1), (1, 1)))
         p0, p1 = c - ed.u * w / 2 + ed.nout * 0.06, c + ed.u * w / 2 + ed.nout * 0.06
@@ -1278,7 +1391,7 @@ def shop_dress(B, ed, ta, tb, z_glass, z_band, u, zg, mats, rng, rep, seating=0,
         t = ta + 0.25 / ed.L if rng.random() < 0.5 else tb - 0.25 / ed.L
         zc = z_band + 0.6
         base = ed.P(t, zc)
-        sm = B.mat(f"sign_{(u['sign_k'] + 3) % SIGN_VARIANTS}", u["sign"], 0.4)
+        sm = B.mat(sign_kind((u['sign_k'] + 3) % SIGN_VARIANTS, u["sign"]), u["sign"], 0.4)
         B.tube(base + Z * 0.33, base + ed.nout * 0.75 + Z * 0.33, g.rect_section(0.03, 0.03), mats["steel"])
         c = base + ed.nout * 0.5
         for sg in (1, -1):

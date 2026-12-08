@@ -3,13 +3,17 @@ weather.py - houses that have stood in the rain for years: dirt splashed up from
 down from window sills, balconies and parapets, uneven patches, colour washed out by the sun (more on the south and
 west), green algae on north walls, moss and lichen on north roof slopes, dark streaks down the roof.
 
-How: every wall piece and roof face of a house gets a chart in one weathering atlas for the whole area (walls
-7 cm, roofs 15 cm a pixel); house.py registers the charts with what it knows (openings, ground, wall top, roof
+How: every wall piece and roof face of a house gets a chart in the area's weathering atlas (walls 20 cm, roofs
+50 cm a pixel: dirt and streaks are soft anyway, and the atlas is the biggest texture of the scene); the atlas is cut into pages of 8192 x 8192 px (a house's charts all on one page), saved as
+weathering.1001.png, weathering.1002.png ... and used in Blender as ONE tiled (UDIM) image: page k = UV tile k
+(u from k to k + 1). Before (one image, height growing with the area) the inner ring needed one 8192 x 44,864 px
+image (367 Mpx), more than a graphics card holds in one texture. house.py registers the charts with what it knows (openings, ground, wall top, roof
 plane), the atlas is painted in numpy (3D value noise in scene coordinates, so it runs on across corners and from
 house to house) and every face of the house gets a second UV map "grime" into it. Materials of walls, roofs, plinth,
 sills, steps ... multiply their colour by it (Blender: node group "Weathering"):
     G fade -> paler, less saturated, then R dirt -> x warm grey (up to x ~0.4), then B algae / moss -> green
-Unreal: the same atlas + UV channel 1 in the master material (texture coordinate index 1), see the project doc.
+Unreal: the page PNGs + UV channel 1 in the master material (texture coordinate index 1; u - floor(u) within a
+page, the page = floor(u)), see the project doc.
 Per house (profile): years since the facade / roof were last built, renovated or repainted (by era; 12 % just done
 up), the wall material (brick hides streaks and fades little, smooth render shows streaks most, rough render holds
 dirt, wood greys), the sills (aluminium with a drip edge: fewer streaks), its own character; west / south-west walls
@@ -19,7 +23,8 @@ import math
 
 import numpy as np
 
-RES_WALL, RES_ROOF = 0.09, 0.2                                       # metres a pixel
+RES_WALL, RES_ROOF = 0.20, 0.50          # metres a pixel (2026-12-08 13:50: 4x fewer pixels; was 0.10 / 0.25, before 0.09 / 0.2)
+PAGE = 8192                                                            # atlas page (UDIM tile) size, px
 # years since the facade was built, last renovated or repainted - by the era of the street (uniform in the range);
 # some houses were just done up. Weathering grows with the years (YEARS_FULL: "fully" weathered, age 1).
 YEARS = {"modern": (1, 14), "late": (4, 32), "postwar": (6, 40), "rebuilt": (6, 40), "oldtown": (8, 45), "de": (5, 35)}
@@ -109,40 +114,65 @@ def smooth(x):
 # ----------------------------------------------------------------------------- atlas
 
 class Atlas:
-    """one weathering atlas for the area: charts packed in shelves (width fixed, height grows)"""
+    """the weathering atlas of an area: pages of PAGE x PAGE px, charts packed in shelves; all charts of one house
+    go onto one page (place), a new page starts when they do not fit"""
 
-    def __init__(self, width=8192, pad=2):
+    def __init__(self, width=PAGE, pad=2):
         self.W, self.pad = width, pad
         self.charts = []
-        self.x, self.y, self.shelf = 8, 0, 0                           # (0..7, 0..7): the clean corner
-        self.H = 8
+        self.page, self.x, self.y, self.shelf = 0, 8, 0, 0             # page 0 (0..7, 0..7): the clean corner
+        self.H = [8]                                                   # used height per page
 
-    def alloc(self, w, h):
-        w, h = w + 2 * self.pad, h + 2 * self.pad
-        if self.x + w > self.W:
-            self.x, self.y, self.shelf = 0, self.y + self.shelf, 0
-        x, y = self.x, self.y
-        self.x += w
-        self.shelf = max(self.shelf, h)
-        self.H = max(self.H, self.y + self.shelf)
-        return x + self.pad, y + self.pad
+    def place(self, charts):
+        """put the charts of one house onto the current page (shelf packing), else onto a new one"""
+        p = self.pad
+        for attempt in range(2):
+            x, y, shelf, pos = self.x, self.y, self.shelf, []
+            for c in charts:
+                w, h = min(c.w + 2 * p, self.W), c.h + 2 * p
+                if x + w > self.W:
+                    x, y, shelf = 0, y + shelf, 0
+                pos.append((x, y))
+                x += w
+                shelf = max(shelf, h)
+            if y + shelf <= self.W or (attempt and not self.charts_on_page()):
+                for c, (cx, cy) in zip(charts, pos):
+                    c.page, c.x, c.y = self.page, cx + p, cy + p
+                    c.w = min(c.w, self.W - 2 * p)                     # (a chart wider than a page: cut)
+                self.x, self.y, self.shelf = x, y, shelf
+                self.H[self.page] = max(self.H[self.page], min(y + shelf, self.W))
+                self.charts += charts
+                return
+            self.page += 1                                             # a new page
+            self.x, self.y, self.shelf = 0, 0, 0
+            self.H.append(0)
 
-    def paint(self, log=print):
-        """-> uint8 image (H, W, 4), row 0 at the bottom (Blender's order)"""
-        H = int(math.ceil(self.H / 64.0) * 64)
-        img = np.zeros((H, self.W, 3), np.float32)
-        for c in self.charts:
-            v = c.render()                                             # (h, w, 3)
+    def charts_on_page(self):
+        return any(c.page == self.page for c in self.charts[-50:])
+
+    def page_size(self, k):
+        return self.W, int(min(self.W, math.ceil(max(self.H[k], 8) / 64.0) * 64))
+
+    def paint_pages(self, log=print):
+        """-> [(page, uint8 image (H, W, 3), row 0 at the bottom)], one page at a time (generator)"""
+        for k in range(len(self.H)):
+            W, H = self.page_size(k)
+            img = np.zeros((H, W, 3), np.uint8)
             p = self.pad
-            ve = np.pad(v, ((p, p), (p, p), (0, 0)), mode="edge")       # bleed into the padding
-            img[c.y - p:c.y + c.h + p, c.x - p:c.x + c.w + p] = ve
-        img[:8, :8] = 0.0
-        out = np.empty((H, self.W, 4), np.uint8)
-        out[..., :3] = np.clip(img * 255 + 0.5, 0, 255).astype(np.uint8)
-        out[..., 3] = 255
-        self.H = H
-        log(f"  weathering atlas: {self.W} x {H} px, {len(self.charts)} charts")
-        return out
+            for c in self.charts:
+                if c.page != k:
+                    continue
+                v = c.render()                                         # (h, w, 3) 0..1
+                ve = np.pad(v, ((p, p), (p, p), (0, 0)), mode="edge")   # bleed into the padding
+                ve = np.clip(ve * 255 + 0.5, 0, 255).astype(np.uint8)
+                y0, x0 = c.y - p, c.x - p
+                hh, ww = min(ve.shape[0], H - y0), min(ve.shape[1], W - x0)
+                img[y0:y0 + hh, x0:x0 + ww] = ve[:hh, :ww]
+            if k == 0:
+                img[:8, :8] = 0
+            yield k, img
+        log(f"  weathering atlas: {len(self.H)} page(s) of {self.W} px "
+            f"({sum(self.page_size(k)[1] for k in range(len(self.H))) * self.W / 1e6:.0f} Mpx), {len(self.charts)} charts")
 
 
 class House:
@@ -182,8 +212,7 @@ class WallChart:
         self.res = RES_WALL
         self.w = max(1, int(math.ceil((self.s_hi - self.s_lo) / self.res)))
         self.h = max(1, int(math.ceil((self.z_hi - self.z_lo) / self.res)))
-        self.x, self.y = house.atlas.alloc(self.w, self.h)
-        house.atlas.charts.append(self)
+        self.page, self.x, self.y = 0, 0, 0                            # (Atlas.place, when the house is done)
 
     def dist(self, c):
         """(distance from the wall plane, s along it) of the point c (house frame)"""
@@ -195,7 +224,8 @@ class WallChart:
         s = float((np.asarray(p[:2], float) - self.a) @ self.u)
         s = min(max(s, self.s_lo), self.s_hi)
         z = min(max(float(p[2]), self.z_lo), self.z_hi)
-        return (self.x + (s - self.s_lo) / self.res, self.y + (z - self.z_lo) / self.res)
+        s = min(s, self.s_lo + self.w * self.res)
+        return (self.page * PAGE + self.x + (s - self.s_lo) / self.res, self.y + (z - self.z_lo) / self.res)
 
     def render(self):
         H = self.h_
@@ -264,7 +294,7 @@ class WallChart:
             dz = np.maximum(sz - Zb, 0.0)
             Ls = float(rng.uniform(*lsr))
             wig = 0.05 * np.sin(dz * float(rng.uniform(2.0, 5.0)) + float(rng.uniform(0, 6.3)))
-            wdt = w0 + 0.07 * dz
+            wdt = np.maximum(w0 + 0.07 * dz, 0.6 * self.res)          # (never thinner than the pixels)
             v = np.exp(-0.5 * ((Sb - sx - wig) / wdt) ** 2) * (1 - np.exp(-dz / 0.05)) * np.exp(-dz / Ls)
             streak[:j1, i0:i1] = np.maximum(streak[:j1, i0:i1], v * amp * mod[:j1, i0:i1])
         corner = 0.2 * np.exp(-np.minimum(S, self.L - S).clip(0) / 0.4)
@@ -305,14 +335,14 @@ class RoofChart:
         self.res = RES_ROOF
         self.w = max(1, int(math.ceil((self.s_hi - self.s_lo) / self.res)))
         self.h = max(1, int(math.ceil((self.t_hi - self.t_lo) / self.res)))
-        self.x, self.y = house.atlas.alloc(self.w, self.h)
-        house.atlas.charts.append(self)
+        self.page, self.x, self.y = 0, 0, 0                            # (Atlas.place, when the house is done)
 
     def uv(self, p):
         q = np.asarray(p, float) - self.O
         s = min(max(float(q @ self.S), self.s_lo), self.s_hi)
         t = min(max(float(q @ self.T), self.t_lo), self.t_hi)
-        return (self.x + (s - self.s_lo) / self.res, self.y + (t - self.t_lo) / self.res)
+        s = min(s, self.s_lo + self.w * self.res)
+        return (self.page * PAGE + self.x + (s - self.s_lo) / self.res, self.y + (t - self.t_lo) / self.res)
 
     def render(self):
         H = self.h_
@@ -356,6 +386,7 @@ def assign(B, house):
     #                                     whose flat roof went through bmesh's triangulate (2026-12-08)
     lay = bm.loops.layers.uv.get("grime") or bm.loops.layers.uv.new("grime")
     walls, roofs = house.walls, house.roofs
+    house.atlas.place(walls + roofs)                                   # the house's charts onto one page
     if walls:
         A = np.array([c.a for c in walls])
         U = np.array([c.u for c in walls])
@@ -391,7 +422,8 @@ def assign(B, house):
 
 
 def normalize(objs, atlas):
-    """atlas pixels -> 0..1 on the meshes' "grime" UV maps"""
+    """atlas pixels -> UDIM UVs on the meshes' "grime" UV maps: page k -> u in k..k+1, v 0..1 over the page"""
+    Hs = np.array([atlas.page_size(k)[1] for k in range(len(atlas.H))], np.float64)
     for ob in objs:
         me = ob.data
         uvl = me.uv_layers.get("grime")
@@ -399,28 +431,61 @@ def normalize(objs, atlas):
             continue
         a = np.empty(len(me.loops) * 2, np.float32)
         uvl.data.foreach_get("uv", a)
-        a[0::2] /= atlas.W
-        a[1::2] /= atlas.H
+        u, v = a[0::2].astype(np.float64), a[1::2].astype(np.float64)
+        page = np.clip(np.floor(u / atlas.W), 0, len(Hs) - 1)
+        x = u - page * atlas.W
+        a[0::2] = page + x / atlas.W
+        a[1::2] = v / Hs[page.astype(int)]
         uvl.data.foreach_set("uv", a)
 
 
 # ----------------------------------------------------------------------------- Blender: image + node group
 
-def image(pixels, name="weathering", save=None):
-    """the atlas as a packed Blender image (and a PNG at save: the same picture for the Unreal material)"""
+def write_png(path, rgb):
+    """an RGB uint8 image (row 0 at the bottom) as a PNG file (zlib; no Pillow in Blender's Python)"""
+    import struct
+    import zlib
+    rgb = np.ascontiguousarray(rgb[::-1])
+    h, w = rgb.shape[:2]
+    raw = np.zeros((h, w * 3 + 1), np.uint8)                           # filter byte 0 per row
+    raw[:, 1:] = rgb.reshape(h, w * 3)
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+                chunk(b"IDAT", zlib.compress(raw.tobytes(), 6)) + chunk(b"IEND", b""))
+
+
+def save_pages(atlas, folder, name="weathering", log=print):
+    """paint the atlas page by page into folder/<name>.1001.png, .1002.png ... -> the paths"""
+    from pathlib import Path
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for k, img in atlas.paint_pages(log):
+        pth = folder / f"{name}.{1001 + k}.png"
+        write_png(pth, img)
+        paths.append(pth)
+        del img
+    return paths
+
+
+def image(paths, name="weathering", pack=True):
+    """the pages as ONE tiled (UDIM) Blender image, packed into the .blend"""
     import bpy
-    H, W = pixels.shape[:2]
     img = bpy.data.images.get(name)
     if img is not None:
         bpy.data.images.remove(img)
-    img = bpy.data.images.new(name, W, H, alpha=False)
+    first = str(paths[0])
+    img = bpy.data.images.load(first, check_existing=False)
+    img.name = name
+    img.source = 'TILED'                                               # (also with one page: the UVs are UDIM)
+    img.filepath = first.replace(".1001.png", ".<UDIM>.png")
+    img.reload()
     img.colorspace_settings.name = "Non-Color"
-    img.pixels.foreach_set((pixels.astype(np.float32) / 255.0).ravel())
-    if save is not None:
-        img.filepath_raw = str(save)
-        img.file_format = "PNG"
-        img.save()
-    img.pack()
+    if pack:
+        img.pack()
     return img
 
 
@@ -488,7 +553,10 @@ def node_group(img):
 
 
 def kind_of(mat):
-    """the texture kind of a house material (names: cc0_<kind>_<hex>, garage_<kind>_<hex>[_plain])"""
+    """the texture kind of a house material (shared materials carry it as "kind"; older names: cc0_<kind>_<hex>,
+    garage_<kind>_<hex>[_plain])"""
+    if mat.get("kind"):
+        return str(mat["kind"]).partition(".")[0]
     nm = mat.name
     for pre in ("cc0_", "garage_"):
         if nm.startswith(pre):
