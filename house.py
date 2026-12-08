@@ -237,7 +237,7 @@ def build_wall_zoned(B, ed, zb, prof, openings, zones):
 
 
 def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, main=True, cover=None, shop=False,
-                chimney_p=1.0, ring=None, upper=None):
+                chimney_p=1.0, ring=None, upper=None, basement=None):
     """f: census building; lod2: compact LoD2 building (or one part of it: {"ground", "roofs", "zg"});
     nbr_rings: neighbours' outlines (UTM; other parts of the same building too); origin (E, N, H)
     cols: the house's style (style_plan: colours, facade, windows, door, canopy, terrace, balcony, dormers, PV)
@@ -246,6 +246,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     is covered all along is left out (nobody sees it), an opening with something built in front of it is too;
     shop: shop windows on the ground floor (not at the back); ring: the ground ring to use (default: the longest)
     upper: the set-back top storey of a flat roof (massing.py), built on the roof terrace: {"lower": the ring under it}
+    basement: basement windows (style_plan, fitted to the building in build_area: basement_fit) or None
     -> (bmesh Builder, report)"""
     sty = cols
     E0, N0, H0 = origin
@@ -286,7 +287,10 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
         roof_levels = 1 if pitched and top_z - eaves_z > 2.6 else 0
     flats = tags.get("building") in ("apartments", "dormitory") or levels >= 3   # balconies at the back
     knee = 1.0 if roof_levels else 0.35
-    fh = float(np.clip((eaves_z - z0f - knee) / levels, 2.6, 3.1))
+    bsm = basement if upper is None and not shop else None
+    if bsm is not None:                                                # a raised ground floor (storeys: as before)
+        z0f = bsm["z0"]
+    fh = float(np.clip((eaves_z - z0f - knee) / levels, RAISED_FH if bsm and bsm["type"] == "raised" else 2.6, 3.1))
     floors = [zg + z0f + i * fh for i in range(levels)]
     attic = [zg + z0f + levels * fh + i * 2.65 for i in range(roof_levels)]
     if front is None:
@@ -318,6 +322,9 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
         return False
 
     B = B if B is not None else g.Builder()
+    for k_, s_ in (("brick", sty.get("brick_set")), ("stone", sty.get("stone_set"))):
+        if s_:                                                         # the row's own clinker / stone set (cc0)
+            B.kind_map[k_] = f"{k_}.{s_}"
     wall_m = B.mat(sty["wall_kind"], sty["wall"], 0.9)
     plinth_m = B.mat(sty["plinth_kind"], sty["plinth"], 0.85)
     sill_m = B.mat("sill", sty["sill"], 0.4, 0.5, textured=False) if sty["sill_kind"] == "alu" else \
@@ -365,7 +372,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     dstyle = sty["door"]
     dw, dh = DOOR_SIZE["_side" if dstyle.endswith("_side") else ("_top" if dstyle.endswith("_top") else "")]
     if i_front is not None:                                            # the entrance: the street wall, else the
-        zf0 = zg + Z0                                                  # free wall next best facing the street
+        zf0 = zg + z0f                                                 # free wall next best facing the street
         for i in sorted(free, key=lambda i: -score[i]):                # where the door fits (height, a garage)
             if score[i] < -0.3:
                 break
@@ -404,6 +411,41 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
         tc = min(max(tc, keep + half), 1 - keep - half)
         z0 = zf + sill
         return (tc - half, tc + half, z0, z0 + h, kind)
+
+    def cellar(i, ed, ops):
+        """basement windows ("K") under the ground floor's windows (bsm): under each or each second, some left out;
+        clear of the entrance steps, the garden door and its terrace, what stands in front (a garage, a neighbour)"""
+        kr = np.random.default_rng(g.stable(f["osm"], seed, "basement", i, main) % (2 ** 32))
+        gf = sorted((o for o in ops if o[4] in ("W1", "W2", "W3", "WK", "WS") and o[2] < floors[0] + 1.8),
+                    key=lambda o: o[0])
+        doors = [o for o in ops if o[4] == "DOOR" or (o[4] in ("T1", "T2", "TG") and o[2] < floors[0] + 0.3)]
+        if i == i_back and main and any(o[4] in ("T2", "TG") for o in doors):
+            return []                                                  # the terrace lies in front
+        if bsm["type"] == "raised":                                    # under the ground floor's slab
+            z1 = floors[0] - 0.18
+            z0 = max(z1 - bsm["h"], zg + 0.12)
+        else:                                                          # down into the light well
+            z0, z1 = zg + 0.03, zg + 0.03 + bsm["h"]
+        if z1 - z0 < 0.28:
+            return []
+        start = int(kr.integers(2))
+        out = []
+        for k, o in enumerate(gf):
+            skip = (not bsm["all"] and (k + start) % 2 == 1) | (kr.random() < 0.12)
+            if skip:
+                continue
+            w = min(bsm["w"], (o[1] - o[0]) * ed.L)
+            tc = (o[0] + o[1]) / 2
+            ob = (tc - w / 2 / ed.L, tc + w / 2 / ed.L, z0, z1, "K")
+            if ob[0] < (0.35 + trim[i][0]) / ed.L or ob[1] > 1 - (0.35 + trim[i][1]) / ed.L:
+                continue
+            clear = [(d[0] - (0.7 if d[4] == "DOOR" else 0.3) / ed.L, d[1] + (0.7 if d[4] == "DOOR" else 0.3) / ed.L)
+                     for d in doors]
+            if any(ob[0] < b and ob[1] > a for a, b in clear) or any(ob[0] < q[1] + 0.3 / ed.L and ob[1] > q[0] - 0.3 / ed.L
+                                                                     for q in out) or blocked(ed, ob):
+                continue
+            out.append(ob)
+        return out
 
     # height zones of the wall: clinker ground floor, render bands, the gable clad from the eaves up
     z_gable = zg + eaves_z
@@ -491,7 +533,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
         return [(0.0, zt_c[k]), (1.0, zt_c[(k + 1) % len(zt_c)])]
     accent_m = None
     if dec["accent"] and spans:                                        # the bays in another material
-        if sty["wall_kind"] == "brick":
+        if sty["wall_kind"] in ("brick", "stone"):
             accent_m = B.mat("plaster_smooth", (0.90, 0.89, 0.86), 0.85)
         elif dec["accent_brick"]:
             accent_m = B.mat("brick", (0.45, 0.28, 0.22), 0.9)
@@ -499,7 +541,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
             accent_m = B.mat(sty["wall_kind"], shade(sty["wall"], 0.84), 0.9)
 
     rep["hidden_walls"] = 0
-    shop_spans = []
+    shop_spans, plinth_holes = [], {}
     terrace_door, balcony_doors, balc_w = None, [], {}
     want_balc = sty["balcony_p"] > 0 and rnd.random() < sty["balcony_p"]
     for i, ed in enumerate(edges):
@@ -569,6 +611,8 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                 if o and g.prof_min(prof, o[0], o[1]) >= o[3] + 0.35 and not blocked(ed, o) and \
                         all(o[2] > q[3] + 0.5 or o[0] > q[1] or o[1] < q[0] for q in ops):
                     ops.append(o)
+            if bsm is not None:                                        # basement windows in the plinth
+                ops += cellar(i, ed, ops)
         ped = ed
         for pc in per_edge[i]:                                         # the wall's pieces (massing.py)
             ed = pc["edge"]
@@ -606,6 +650,11 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     B.box((pa_ + pb_) / 2 + ed.nout * 0.025, (pb_ - pa_) / 2, ed.nout * 0.025, Z * 0.06, fascia, skip=((1, -1),))
             for o in pops:
                 kind = o[4]
+                if kind == "K":                                        # a basement window: the plinth gets a hole
+                    hp.basement_window(B, ed, o, zg, bsm, plinth_m, mats)
+                    plinth_holes.setdefault(pc["ci"], []).append(tuple(o[:4]))
+                    rep["basement_windows"] = rep.get("basement_windows", 0) + 1
+                    continue
                 if kind == "DOOR":
                     door_m = B.mat(hp.door_kind(dstyle, dw, dh), sty["door_c"], 0.5)
                     g.build_opening(B, ed, o[:4], 0.20, zg, pw_m, door_m)
@@ -613,23 +662,28 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     rep["doors"] += 1
                     continue
                 w, h, sill, ncas, shut, tkind = WIN[kind]
-                pm = B.mat(tkind, sty["frame"], 0.18)
                 if kind == "SHOP":
                     rep["shop_windows"] = rep.get("shop_windows", 0) + 1
                 dep = 0.14
                 low_wall = base_m if base_m is not None and o[2] < z_base else pw_m
-                g.build_opening(B, ed, o[:4], dep, zg, low_wall, pm, sill_m if kind not in ("T2", "TG", "SHOP") else None)
+                if kind == "SHOP":
+                    g.build_opening(B, ed, o[:4], dep, zg, low_wall, B.mat(tkind, sty["frame"], 0.18), None)
+                else:                                                  # frame cut out + a view inside, picked
+                    hp.glazed(B, ed, o, dep, zg, low_wall, tkind, sty["frame"],                  # per window
+                              sill_m if kind not in ("T2", "TG") else None,
+                              (f["osm"], main, round(float(ed.a[0]), 2), round(float(ed.a[1]), 2), round(o[0], 4),
+                               round(o[2], 2)))
                 rep["windows"] += 1
-                if kind == "T2" and o[2] > zg + Z0 + 0.5:                   # a balcony in front of an upper door
+                if kind == "T2" and o[2] > zg + z0f + 0.5:                  # a balcony in front of an upper door
                     balcony_doors.append((i, o, ed))
-                elif kind == "T1" and o[2] > zg + Z0 + 0.5:                 # French window: a railing across it
+                elif kind == "T1" and o[2] > zg + z0f + 0.5:                # French window: a railing across it
                     jm = B.mat("railing", sty["railing_c"], material_=hp.cutout_material("bars", sty["railing_c"]))
                     L_ = (o[1] - o[0]) * ed.L
                     q4 = [ed.P(o[0], o[2] + 0.05, 0.06), ed.P(o[1], o[2] + 0.05, 0.06), ed.P(o[1], o[2] + 0.95, 0.06),
                           ed.P(o[0], o[2] + 0.95, 0.06)]
                     B.face(q4, jm, want=ed.nout, uv=[(0, 0), (L_, 0), (L_, 1), (0, 1)])
                     rep["juliet"] = rep.get("juliet", 0) + 1
-                elif kind in ("T2", "TG") and i == i_back and terrace_door is None and main and o[2] < zg + Z0 + 0.3:
+                elif kind in ("T2", "TG") and i == i_back and terrace_door is None and main and o[2] < zg + z0f + 0.3:
                     terrace_door = (i, o, ed)
                 if sty["surround"] is not None and kind in ("W2", "W1", "TG", "T2") and \
                         (base_m is None or o[2] > z_base):                 # window surround (Faschen)
@@ -669,7 +723,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     for k, sp in shop_spans:
         ground_open[k].append(sp)
     if upper is None:
-        g.build_plinth(B, Qc, edges_c, shared_c, ground_open, zg, plinth_m, h=Z0, out=0.025)
+        g.build_plinth(B, Qc, edges_c, shared_c, ground_open, zg, plinth_m, h=z0f, out=0.025, holes=plinth_holes)
 
     # ---- garden side: terrace (awning / glass roof / pergola / privacy screen), balconies
     mats.update({
@@ -695,7 +749,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
             st2["terrace_depth"] = max(sty["terrace_depth"], 2.6)
         if flats:
             st2["terrace_depth"], st2["screen"] = 2.2, False
-        hp.terrace(B, ed, o, zg, zg + Z0, st2, rnd, mats, ends, rep, max_w=4.0 if flats else 5.5)
+        hp.terrace(B, ed, o, zg, zg + z0f, st2, rnd, mats, ends, rep, max_w=4.0 if flats else 5.5)
     for i, o, ed in balcony_doors:
         if posts_balc is not None and (i, o) == posts_balc[:2]:
             hp.balcony(B, ed, o, sty, mats, rnd, rep, posts_to=zg + 0.12, depth=min(max(sty["terrace_depth"], 2.6) - 0.1, 2.6))
@@ -794,7 +848,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
             sty_u.update(wall_kind="siding", wall=sty["wood"])
         elif clad == "dark":
             sty_u.update(wall_kind="plaster_smooth", wall=(0.27, 0.28, 0.30))
-        elif sty["wall_kind"] == "brick":
+        elif sty["wall_kind"] in ("brick", "stone"):
             sty_u.update(wall_kind="plaster_smooth", wall=(0.90, 0.89, 0.86))
         _, rep_u = build_house(f, lod2u, nbr_rings, origin, sty_u, seed, front=front, B=B, main=False, cover=cover,
                                chimney_p=0.0, ring=lod2u["ground"][0], upper={"lower": Qc})
@@ -1128,6 +1182,37 @@ def assign_parts(buildings, lod2s, min_share=0.4, step=0.5):
     return out, rest
 
 
+def basement_fit(f, part, bsm):
+    """the row's basement windows (style_plan) for one building, or None: 2-3 storeys only (counted as build_house
+    does, from the main part); a raised ground floor only as high as lets the storeys keep RAISED_FH - lower than
+    RAISED_MIN: a light well at the usual height instead"""
+    roof = g.Roof([[tuple(float(v) for v in q) for q in p] for p in part["roofs"]])
+    if not roof:
+        return None
+    pitched = roof.pitched()
+    eaves = min(float(P[:, 2].min()) for P, _, _ in roof.p) - part["zg"]
+    top = roof.top() - part["zg"]
+    tags = f.get("tags", {})
+    try:
+        levels = max(1, int(float(tags.get("building:levels"))))
+    except (TypeError, ValueError):
+        levels = max(1, int(round((eaves - Z0 - (1.0 if pitched else 0.35)) / 2.8)))
+    if levels not in BASEMENT_LEVELS:
+        return None
+    try:
+        roof_levels = int(float(tags.get("roof:levels")))
+    except (TypeError, ValueError):
+        roof_levels = 1 if pitched and top - eaves > 2.6 else 0
+    out = dict(bsm)
+    if out["type"] == "raised":
+        z0 = min(out["z0"], eaves - (1.0 if roof_levels else 0.35) - RAISED_FH * levels)
+        if z0 < RAISED_MIN:
+            out.update(type="well", z0=Z0, h=WELL_H)
+        else:
+            out["z0"] = round(float(z0), 2)
+    return out
+
+
 def synth_part(f, zg):
     """no LoD2: the OSM outline with a roof made from OSM (storeys, roof shape) - gabled along the long side"""
     tags = f.get("tags", {})
@@ -1258,10 +1343,66 @@ FACADES = {
     "oldtown": [("render", 30), ("render_rough", 15), ("bands", 20), ("slate_gable", 20), ("clinker", 15)],
 }
 FACADES["de"] = FACADES["late"]
+# natural stone (cc0 kind "stone"): (whole wall, ground floor / base) chances by era - drawn on top of FACADES with
+# their own generator; which stone set (ashlar, slab cladding, rubble, sandstone, limestone) by era; a stone plinth
+STONE_P = {"oldtown": (0.20, 0.12), "rebuilt": (0.12, 0.10), "postwar": (0.03, 0.06), "late": (0.015, 0.04),
+           "modern": (0.03, 0.04), "de": (0.02, 0.05)}     # most houses stay rendered: stone is the exception
+STONE_SETS = {
+    "oldtown": [("Bricks083", 30), ("Bricks084", 20), ("Bricks108A", 15), ("Bricks110A", 15), ("Bricks008", 20)],
+    "postwar": [("Bricks083", 20), ("Bricks108A", 20), ("Bricks110A", 15), ("Bricks008", 15), ("Bricks089", 10),
+                ("Bricks063", 10), ("Bricks084", 10)],
+    "late": [("Bricks063", 20), ("Bricks065", 15), ("Bricks108A", 15), ("Bricks110A", 15), ("Bricks083", 15),
+             ("Bricks008", 10), ("Bricks084", 10)],
+    "modern": [("Bricks063", 35), ("Bricks065", 35), ("Bricks008", 15), ("Bricks108A", 15)]}
+STONE_SETS["rebuilt"], STONE_SETS["de"] = STONE_SETS["oldtown"], STONE_SETS["late"]
+P_STONE_PLINTH = {"oldtown": 0.25, "rebuilt": 0.15, "postwar": 0.10, "late": 0.06, "modern": 0.06, "de": 0.06}
+BRICK_SHADE = (0.93, 1.0, 1.07)                 # a row's clinker a little darker / lighter (3 steps: few textures)
+# basement windows (Kellerfenster) in the plinth of some 2-3 storey houses, under the ground floor's windows - a
+# row's choice, by era: 'raised' (Hochparterre: the ground floor 0.60-0.95 m up, 4-6 steps, the windows wholly over
+# the ground) mostly up to the 1960s, 'well' (Lichtschacht: the usual 0.45 m, the window down to the ground behind
+# a light well with a grating) later; small (0.6-1.0 x 0.4-0.5 m), one sash / two / wired glass / glass blocks
+BASEMENT_LEVELS = (2, 3)
+P_BASEMENT = {"oldtown": 0.45, "rebuilt": 0.45, "postwar": 0.50, "late": 0.35, "modern": 0.20, "de": 0.35}
+P_RAISED = {"oldtown": 0.85, "rebuilt": 0.80, "postwar": 0.75, "late": 0.40, "modern": 0.20, "de": 0.50}
+RAISED_Z0 = (0.65, 0.95)                         # the raised ground floor (clamped: storeys keep 2.55 m, else a
+RAISED_MIN, RAISED_FH = 0.60, 2.55               # light well); a raised house's storeys may be 2.55 m (not 2.6)
+BASEMENT_SIZE = [((0.80, 0.40), 30), ((0.80, 0.50), 20), ((1.00, 0.50), 20), ((1.00, 0.40), 15), ((0.60, 0.40), 15)]
+BASEMENT_GLASS = {"oldtown": [("hopper", 45), ("two", 15), ("wire", 25), ("blocks", 15)],
+                  "postwar": [("hopper", 45), ("two", 15), ("wire", 20), ("blocks", 20)],
+                  "late": [("hopper", 60), ("two", 20), ("wire", 10), ("blocks", 10)],
+                  "modern": [("hopper", 75), ("two", 25)]}
+BASEMENT_GLASS["rebuilt"], BASEMENT_GLASS["de"] = BASEMENT_GLASS["oldtown"], BASEMENT_GLASS["late"]
+P_BASEMENT_BARS = {"oldtown": 0.40, "rebuilt": 0.35, "postwar": 0.30, "late": 0.15, "modern": 0.05, "de": 0.2}
+BASEMENT_ALL = 0.6                               # under every ground floor window (else every second), each 12 % left out
+WELL_H = 0.32                                    # a light well window: 3 cm under the grating's rim to 35 cm
+# handrails at the entrance steps (house_parts.stair_rail): colour by era (a row's choice), round or square posts;
+# each house: one side or both (4+ steps: both), under the rail nothing / a second tube / bars (4+ steps: never bare)
+HANDRAIL_STAINLESS = (0.72, 0.72, 0.71)
+HANDRAIL_C = {"modern": [(HANDRAIL_STAINLESS, 50), (ANTHRACITE, 40), ((0.62, 0.63, 0.62), 10)],
+              "late": [(ANTHRACITE, 35), ((0.62, 0.63, 0.62), 25), ((0.92, 0.92, 0.90), 15), (HANDRAIL_STAINLESS, 15),
+                       ((0.33, 0.24, 0.18), 10)],
+              "postwar": [(ANTHRACITE, 40), ((0.62, 0.63, 0.62), 25), ((0.92, 0.92, 0.90), 15), ((0.25, 0.30, 0.27), 10),
+                          ((0.33, 0.24, 0.18), 10)]}
+HANDRAIL_C["oldtown"] = HANDRAIL_C["rebuilt"] = HANDRAIL_C["postwar"]
+HANDRAIL_C["de"] = HANDRAIL_C["late"]
+P_RAIL_BOTH, P_RAIL_MID = 0.30, 0.30             # low steps: both sides / a second tube under the rail
+P_RAIL_BARS = 0.65                               # 4+ steps: bars (else a second tube)
+P_RAIL = 0.5                                     # low (3-step) entrances with a handrail at all; 4+ steps: always
+
+
+def handrail(f, seed, colour, post):
+    """the house's entrance handrail (house_parts.stair_rail), from its own generator"""
+    r = np.random.default_rng(g.stable(f["osm"], seed, "handrail") % (2 ** 32))
+    both, side, mid, bars = r.random() < P_RAIL_BOTH, int(r.choice((-1, 1))), r.random() < P_RAIL_MID, r.random() < P_RAIL_BARS
+    on = r.random() < P_RAIL                                           # drawn last: the rest stays as it was
+    return {"on": on, "c": colour, "post": post, "both": both, "side": side,
+            "infill": "bars" if bars and mid else ("mid" if mid else "none"), "infill_high": "bars" if bars else "mid"}
 BRICKS = {
     "late": [((0.52, 0.27, 0.20), 28), ((0.40, 0.26, 0.21), 24), ((0.60, 0.35, 0.24), 18), ((0.33, 0.30, 0.29), 10),
-             ((0.66, 0.57, 0.43), 12), ((0.47, 0.33, 0.27), 8)],
-    "modern": [((0.30, 0.29, 0.29), 35), ((0.70, 0.64, 0.52), 25), ((0.52, 0.30, 0.22), 20), ((0.62, 0.60, 0.57), 20)],
+             ((0.66, 0.57, 0.43), 12), ((0.47, 0.33, 0.27), 8), ((0.70, 0.58, 0.38), 8), ((0.42, 0.36, 0.38), 6),
+             ((0.78, 0.76, 0.72), 4)],
+    "modern": [((0.30, 0.29, 0.29), 35), ((0.70, 0.64, 0.52), 25), ((0.52, 0.30, 0.22), 20), ((0.62, 0.60, 0.57), 20),
+               ((0.85, 0.84, 0.80), 10), ((0.75, 0.65, 0.50), 10)],
 }
 for _e in ("postwar", "rebuilt", "oldtown", "de"):
     BRICKS[_e] = BRICKS["late"]
@@ -1449,6 +1590,18 @@ def style_plan(buildings, styles, seed=0, measured=None):
         rng = np.random.default_rng(g.stable(gk, seed, "style") % (2 ** 32))
         row = len(mem) > 1
         fac = wpick(FACADES[era], rng)
+        rm = np.random.default_rng(g.stable(gk, seed, "masonry") % (2 ** 32))   # brick / stone: own generator
+        ps, pb = STONE_P.get(era, (0.04, 0.07))
+        r_ = rm.random()
+        if r_ < ps:
+            fac = "stone"
+        elif r_ < ps + pb and fac != "clinker":
+            fac = "stone_base"
+        stone_set = wpick(STONE_SETS.get(era, STONE_SETS["late"]), rm)
+        stone_c = tuple(float(v) for v in np.clip(np.asarray(g.cc0.meta().get(stone_set, {}).get("mean", (0.6, 0.58, 0.52)))
+                                                  * rm.uniform(0.9, 1.1), 0, 1)) if g.cc0.available() else (0.62, 0.60, 0.55)
+        stone_plinth = rm.random() < P_STONE_PLINTH.get(era, 0.08)
+        brick_shade = float(rm.choice(BRICK_SHADE))
         walls = WALLS.get(st, WALLS["de"])
         pastels = [w for w in walls if not g.is_brick(w[0])]
         brick_c = wpick(BRICKS.get(era, BRICKS["late"]), rng)
@@ -1480,11 +1633,36 @@ def style_plan(buildings, styles, seed=0, measured=None):
         fascia_kind = "siding" if fascia == (0.42, 0.29, 0.18) else "plaster_smooth"
         plinth_kind = wpick([("plinth", 65), ("brick", 20), ("concrete", 15)], rng)
         plinth = brick_c if plinth_kind == "brick" else (wpick(GREYS, rng) if plinth_kind == "plinth" else CONCRETE)
+        if stone_plinth:
+            plinth_kind, plinth = "stone", shade(stone_c, 0.85)
+        # the row's clinker: one of the 4 sets closest to the colour of the walls (formats, mixed colours, joints
+        # differ) - which of the 4 is the row's pick; the colour is the house's own (measured) one, below
+        brick_k = int(rm.choice(4, p=np.array([4, 3, 2, 1], float) / 10.0))
+        rb = np.random.default_rng(g.stable(gk, seed, "basement") % (2 ** 32))   # own generator: nothing else moves
+        basement = None
+        if rb.random() < P_BASEMENT.get(era, 0.3):
+            raised = rb.random() < P_RAISED.get(era, 0.5)
+            bw_, bh_ = wpick(BASEMENT_SIZE, rb)
+            glass_ = wpick(BASEMENT_GLASS.get(era, BASEMENT_GLASS["late"]), rb)
+            plastic = rb.random() < (0.6 if era in ("late", "modern", "de") else 0.25)
+            basement = {"type": "raised" if raised else "well", "z0": round(float(rb.uniform(*RAISED_Z0)), 2) if raised else Z0,
+                        "w": bw_, "h": bh_ if raised else WELL_H, "glass": glass_,
+                        "frame": frame if plastic else wpick([((0.38, 0.40, 0.40), 40), ((0.30, 0.33, 0.28), 20),
+                                                               ((0.36, 0.27, 0.20), 20), (FRAME, 20)], rb),
+                        "bars": glass_ != "blocks" and rb.random() < P_BASEMENT_BARS.get(era, 0.2),
+                        "bars_c": wpick([(ANTHRACITE, 50), ((0.55, 0.56, 0.55), 30), ((0.92, 0.92, 0.90), 20)], rb),
+                        "all": rb.random() < BASEMENT_ALL,
+                        "well_kind": "concrete" if rb.random() < 0.5 else "plastic",
+                        "well_c": wpick([((0.42, 0.43, 0.43), 50), ((0.26, 0.27, 0.28), 30), ((0.60, 0.59, 0.56), 20)], rb),
+                        "grate_c": wpick([((0.60, 0.61, 0.60), 70), ((0.42, 0.43, 0.43), 30)], rb)}
         surround = (wpick([((0.94, 0.94, 0.92), 60), ((0.80, 0.80, 0.78), 40)], rng)
                     if fac in ("render", "render_rough", "bands") and rng.random() < 0.22 else None)
         same_door = rng.random() < 0.5
         door0 = (wpick(DOOR_STYLES.get(era, DOOR_STYLES["late"]), rng), pick(DOORS, rng))
         steps_kind = wpick([("concrete", 55), ("brick", 25), ("plinth", 20)], rng)
+        rr_ = np.random.default_rng(g.stable(gk, seed, "handrail") % (2 ** 32))   # entrance handrails: own generator
+        rail_c = wpick(HANDRAIL_C.get(era, HANDRAIL_C["late"]), rr_)
+        rail_post = "round" if rail_c == HANDRAIL_STAINLESS or rr_.random() < 0.35 else "square"
         dormer_kind = wpick([("shed", 65), ("gable", 35)], rng)
         dormer_clad = wpick([("slate", 40), ("wall", 40), ("siding", 20)], rng)
         mixed = row and len(mem) > 2 and fac not in ("clinker",) and rng.random() < 0.3
@@ -1495,6 +1673,10 @@ def style_plan(buildings, styles, seed=0, measured=None):
             gable = base = band = None
             if fac == "clinker":
                 wall_kind, wall_c = "brick", brick_c
+            elif fac == "stone":
+                wall_kind, wall_c = "stone", stone_c
+            elif fac == "stone_base":
+                base = ("stone", stone_c)
             elif fac == "clinker_base":
                 base = ("brick", brick_c)
             elif fac == "slate_gable":
@@ -1512,7 +1694,7 @@ def style_plan(buildings, styles, seed=0, measured=None):
                 if m["brick"]:
                     wall_kind, wall_c, base, band = "brick", m["wall"], None, None
                     gable = gable if gable and gable[0] != "brick" else None
-                else:
+                elif wall_kind != "stone":                            # (stone keeps its own colour)
                     wall_kind = "plaster" if wall_kind == "brick" else wall_kind
                     wall_c = m["wall"]
                     if band is not None:
@@ -1520,6 +1702,13 @@ def style_plan(buildings, styles, seed=0, measured=None):
                     if m.get("base") is not None:
                         base = ("brick", m["base"])
                         src.append("clinker ground floor")
+            if wall_kind == "brick":                                   # the row's shade of its clinker
+                wall_c = shade(wall_c, brick_shade)
+            brick_set = None
+            if g.cc0.available():                                      # the clinker set: near this colour
+                bc_ = wall_c if wall_kind == "brick" else (base[1] if base and base[0] == "brick" else brick_c)
+                near = g.cc0.ranked("brick", bc_)[:4]
+                brick_set = near[min(brick_k, len(near) - 1)]
             roof_h, roof_kind_h = roof, roof_kind
             if m.get("roof") is not None:
                 src.append("roof")
@@ -1539,13 +1728,15 @@ def style_plan(buildings, styles, seed=0, measured=None):
             out[f["osm"]] = {
                 "style": st, "facade": fac, "mirror": mirror.get(f["osm"], False),
                 "wall": wall_c, "wall_kind": wall_kind, "gable": gable, "base": base, "band": band,
-                "surround": surround if wall_kind != "brick" else None, "roof": roof_h, "roof_kind": roof_kind_h,
+                "surround": surround if wall_kind not in ("brick", "stone") else None, "roof": roof_h, "roof_kind": roof_kind_h,
                 "colour_source": "NRW mesh: " + ", ".join(src) if src else "palette",
                 "plinth": plinth, "plinth_kind": plinth_kind, "frame": frame, "win": win,
                 "sill": shade(wall_c if wall_kind == "brick" else brick_c, 0.9) if wall_kind == "brick" else (0.80, 0.81, 0.82),
                 "sill_kind": "brick" if wall_kind == "brick" else "alu",
                 "shutters": shutters, "shutter": (0.30, 0.31, 0.33) if frame == FRAME_DARK else
                 (shade(frame, 1.15) if frame != FRAME else SHUTTER), "klapp": wpick(KLAPP, rng),
+                "brick_set": brick_set, "stone_set": stone_set if g.cc0.available() else None,
+                "basement": basement, "handrail": handrail(f, seed, rail_c, rail_post),
                 "door": dstyle, "door_c": dcol, "canopy": canopy if not (r2.random() < 0.15) else wpick(
                     CANOPIES.get(era, CANOPIES["late"]), r2),
                 "steps_kind": steps_kind, "steps": brick_c if steps_kind == "brick" else
@@ -1638,6 +1829,7 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
         shop = has_shop(f)
         t = f["type"]
         chim = 0.0 if t in ("U", "B2") else (0.35 if t[0] == "A" else (0.3 if t[0] == "B" else 0.6))
+        bsm = basement_fit(f, parts[main_k], cols["basement"]) if cols.get("basement") and not shop else None
         B = g.Builder()
         if atlas is not None:
             wr = np.random.default_rng(g.stable(osm, seed, "weather") % (2 ** 32))
@@ -1653,7 +1845,7 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
                 return None if z is None else z + H0 - bh
             try:
                 _, rep = build_house(f, p, nb + others, borigin, cols, seed, B=B, main=(k == main_k), cover=cover,
-                                     shop=shop and k == main_k, chimney_p=chim, ring=p["ring"])
+                                     shop=shop and k == main_k, chimney_p=chim, ring=p["ring"], basement=bsm)
             except Exception as ex:                                      # noqa: BLE001  (one odd part: skip it)
                 tot["failed_parts"] += 1
                 log(f"  house {osm} part {k}: {ex}")
@@ -1685,6 +1877,8 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
             if B.weather.p["heavy"]:
                 rep_b["weather_heavy"] = 1                             # a neglected house (strong streaks)
         rep_b["shop"] = shop
+        if bsm is not None and rep_b.get("basement_windows"):
+            rep_b["basement"] = f'{bsm["type"]} {bsm["z0"]:.2f} m {bsm["glass"]}{" bars" if bsm["bars"] else ""}'
         res[osm] = {"object": ob, "colours": cols, "report": rep_b, "origin": [bx, by_, bh],
                     "lod2": [p["id"] for p in parts]}
         tot["buildings"] += 1

@@ -90,6 +90,7 @@ def window_pattern(W, H, n_cas, transom=False, bars=0, slim=False):
             out[bar] = np.asarray(c) * 0.95
             out[handle] = (0.80, 0.80, 0.78) if np.mean(c) < 0.5 else (0.70, 0.70, 0.68)
             return out
+        alb.glass = glass                                              # for the cut-out frame (window_frame)
         return alb, h, (W, H)
     return make
 
@@ -226,6 +227,82 @@ def railing_rgba(style, colour, rng):
     return rgba
 
 
+def cellar_pattern(W, H, style):
+    """a basement window (Kellerfenster) W x H m: 'hopper' (one sash, tilts in at the top), 'two' (two sashes),
+    'wire' (one sash, wired glass, frosted), 'blocks' (glass blocks in mortar, no frame: the colour is the mortar's);
+    the glass dark and dusty - an unlit cellar behind it"""
+    def make(rng):
+        V, U = g._grid(WN)
+        x, y = U * W, V * H
+        fine = g._noise(WN, rng, ((60, 1.0),))
+        dust = np.clip(0.55 * g._sstep(g._noise(WN, rng, ((3, 1.0), (9, 0.5))), -0.8, 1.6) + 0.45 * (1 - y / H), 0, 1)
+        if style == "blocks":                                          # 19 cm blocks, 1.2 cm joints
+            nx, ny = max(1, int(round(W / 0.19))), max(1, int(round(H / 0.19)))
+            px, py = W / nx, H / ny
+            lx, ly = x % px, y % py
+            j = 0.006
+            mortar = (lx < j) | (lx > px - j) | (ly < j) | (ly > py - j)
+            cx, cy = np.abs(lx - px / 2) / (px / 2), np.abs(ly - py / 2) / (py / 2)
+            rr = np.maximum(cx, cy)
+            ripple = 0.5 + 0.5 * np.cos(rr * 15.0 + 0.4 * g._noise(WN, rng, ((20, 1.0),)))
+            k = (0.38 + 0.06 * ripple + 0.05 * (1 - rr) + 0.10 * dust)[..., None]
+            face = k * np.array([0.98, 1.06, 1.02])[None, None, :]
+            h = 0.004 * (~mortar) * (1 - rr ** 4) + 0.0003 * ripple + 0.0002 * fine
+
+            def alb(c, face=face, mortar=mortar, fine=fine):
+                out = face.copy()
+                out[mortar] = (np.asarray(c)[None, None, :] * (1 + 0.03 * fine)[..., None])[mortar]
+                return out
+            return alb, h, (W, H)
+        F, C = 0.045, 0.040
+        n = 2 if style == "two" else 1
+        frame = (x < F) | (x > W - F) | (y < F) | (y > H - F)
+        cw = (W - 2 * F) / n
+        k = np.clip(((x - F) // cw).astype(int), 0, n - 1)
+        lx = x - F - k * cw
+        sash = ~frame & ((lx < C) | (lx > cw - C) | (y < F + C) | (y > H - F - C))
+        glass = ~frame & ~sash
+        sky = 0.10 + 0.17 * (y / H) ** 1.2 + 0.03 * g._noise(WN, rng, ((3, 1.0),))
+        streak = 0.05 * np.exp(-((x * 0.7 - y * 0.6 - 0.3 * W) / (0.12 * W)) ** 2)
+        gl = np.dstack([sky * 0.86 + streak, sky * 0.93 + streak, sky * 1.0 + streak])
+        a = 0.08 + 0.28 * dust
+        if style == "wire":
+            a = a + 0.22
+        gl = gl * (1 - a[..., None]) + np.array([0.33, 0.32, 0.30])[None, None, :] * a[..., None]
+        if style == "wire":                                            # wired glass: a 2.5 cm mesh in it
+            wire = (((x - F) % 0.025) < 0.0035) | (((y - F) % 0.025) < 0.0035)
+            gl[wire] *= 0.72
+        hx = F + k * cw + cw / 2                                       # the handle: on the sash top (it tilts in)
+        handle = ~frame & (np.abs(x - hx) < 0.025) & (y > H - F - C * 0.75) & (y < H - F - C * 0.35)
+        h = 0.02 * frame + 0.012 * sash + 0.0002 * fine
+
+        def alb(c, gl=gl, glass=glass, handle=handle, fine=fine):
+            out = np.asarray(c)[None, None, :] * (1 + 0.012 * fine)[..., None]
+            out[glass] = gl[glass]
+            out[handle] = (0.72, 0.72, 0.70) if np.mean(c) < 0.5 else (0.55, 0.55, 0.54)
+            return out
+        return alb, h, (W, H)
+    return make
+
+
+def grate_pattern(rng):
+    """1 x 1 m pressed steel grating (30 x 30 mm mesh) over a dark pit with leaves and dirt in it"""
+    V, U = g._grid(WN)
+    x, y = U, V
+    bar = ((x % 0.031) < 0.008) | ((y % 0.031) < 0.008)
+    dirt = g._noise(WN, rng, ((5, 1.0), (18, 0.6)))
+    fine = g._noise(WN, rng, ((90, 1.0),))
+    pit = np.dstack([0.05 + 0.03 * np.clip(dirt, 0, 2)] * 3) * np.array([1.2, 1.05, 0.85])[None, None, :]
+    h = 0.006 * bar + 0.0002 * fine
+
+    def alb(c, bar=bar, pit=pit, dirt=dirt, fine=fine):
+        out = pit.copy()
+        steel = np.asarray(c)[None, None, :] * (1 + 0.05 * fine + 0.06 * np.clip(-dirt, -1, 1))[..., None]
+        out[bar] = steel[bar]
+        return out
+    return alb, h, (1.0, 1.0)
+
+
 def register(kind, maker):
     if kind not in g.EXTRA:
         g.EXTRA[kind] = maker
@@ -241,8 +318,13 @@ def door_kind(style, W, H):
     return register(f"fdoor_{style}_{W:.2f}x{H:.2f}", door_pattern(style, W, H))
 
 
+def cellar_kind(W, H, style):
+    return register(f"kwin_{W:.2f}x{H:.2f}_{style}", cellar_pattern(W, H, style))
+
+
 register("klapp", klapp_pattern)
 register("pv", pv_pattern)
+register("grate", grate_pattern)
 register("awning_stripe", awning_pattern("stripe"))
 register("awning_plain", awning_pattern("plain"))
 
@@ -313,6 +395,210 @@ def glass_material(colour=GLASS_C, alpha=0.32, name=None):
     return m
 
 
+# ----------------------------------------------------------------------------- what is behind the glass
+# Every window: its frame as a cut-out (the glass panes transparent) and behind it, 1.5 cm deeper, one tile of a
+# shared atlas of NI x NI "views inside" (TI px each): a dark room, net curtains / drapes / roller or venetian blinds
+# / a plant / a lamp on, the sky and the houses across the street reflected. The tile is picked (and sometimes
+# mirrored) per window, so windows of the same size no longer look alike; one material for all of them.
+
+NI, TI = 8, 128
+CURTAINS = [("none", 22), ("net", 26), ("cafe", 7), ("drapes", 12), ("drapes_net", 7), ("roller", 14),
+            ("venetian", 8), ("closed", 4)]
+DRAPE_C = [((0.80, 0.74, 0.62), 25), ((0.62, 0.62, 0.60), 15), ((0.52, 0.18, 0.15), 12), ((0.18, 0.24, 0.40), 10),
+           ((0.32, 0.40, 0.26), 8), ((0.45, 0.32, 0.22), 10), ((0.88, 0.86, 0.80), 20)]
+
+
+def _wpick(opts, rng):
+    w = np.array([o[1] for o in opts], float)
+    return opts[int(rng.choice(len(opts), p=w / w.sum()))][0]
+
+
+def interior_tile(rng):
+    """one view inside (TI x TI x 3, row 0 at the bottom): room, curtains, reflection"""
+    y, x = np.mgrid[0:TI, 0:TI] / (TI - 1.0)
+    nz = lambda f: g._noise(TI, rng, ((f, 1.0),))[:TI, :TI]             # noqa: E731
+    tint = np.array([1.06, 0.98, 0.90]) if rng.random() < 0.6 else np.array([0.93, 0.97, 1.05])
+    room = (float(rng.uniform(0.035, 0.15)) * (1 + 0.22 * nz(3)))[..., None] * tint
+    for _ in range(int(rng.integers(0, 4))):                           # furniture, a doorway, a picture
+        x0, w = float(rng.uniform(0, 0.9)), float(rng.uniform(0.08, 0.4))
+        y0, h = float(rng.uniform(0, 0.5)), float(rng.uniform(0.1, 0.6))
+        m = (x > x0) & (x < x0 + w) & (y > y0) & (y < y0 + h)
+        room[m] *= float(rng.uniform(0.5, 1.8))
+    if rng.random() < 0.07:                                            # a lamp on
+        cx, cy = float(rng.uniform(0.2, 0.8)), float(rng.uniform(0.3, 0.8))
+        glow = np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / 0.06)
+        room = room + glow[..., None] * np.array([0.95, 0.72, 0.42]) * float(rng.uniform(0.3, 0.6))
+    out = room
+    cur = _wpick(CURTAINS, rng)
+    if cur in ("net", "cafe", "drapes_net"):                           # net curtain (Gardine): lace with folds
+        c = np.array([0.86, 0.85, 0.80]) * float(rng.uniform(0.85, 1.05))
+        n1 = g._noise1(TI, rng, 6)[:TI][None, :]                         # straight vertical folds
+        folds = 0.5 + 0.5 * np.cos(2 * np.pi * x * float(rng.uniform(8, 16)) + 1.5 * n1)
+        a = float(rng.uniform(0.4, 0.7)) * (0.7 + 0.3 * folds)
+        if cur == "cafe":
+            a = a * (y < float(rng.uniform(0.4, 0.6)))
+        else:
+            a = a * (y < float(rng.uniform(0.9, 1.0)))
+        out = out * (1 - a[..., None]) + c * a[..., None]
+    if cur in ("drapes", "drapes_net", "closed"):                      # side drapes (or drawn shut)
+        c = np.array(_wpick(DRAPE_C, rng))
+        folds = 0.75 + 0.25 * np.cos(2 * np.pi * x * float(rng.uniform(10, 20)))
+        if cur == "closed":
+            m = np.ones_like(x, bool)
+        else:
+            wl, wr = float(rng.uniform(0.1, 0.32)), float(rng.uniform(0.1, 0.32))
+            m = (x < wl) | (x > 1 - wr)
+        out = np.where(m[..., None], c * folds[..., None], out)
+    if cur == "roller":                                                # roller blind, part way down
+        c = np.array(_wpick([((0.90, 0.88, 0.82), 50), ((0.80, 0.76, 0.66), 30), ((0.55, 0.55, 0.54), 20)], rng))
+        hdown = float(rng.uniform(0.1, 0.95))
+        m = y > 1 - hdown
+        out = np.where(m[..., None], c * (0.95 + 0.05 * nz(20))[..., None], out)
+        out[(np.abs(y - (1 - hdown)) < 0.02)] *= 0.6                   # its bottom bar
+    if cur == "venetian":                                              # slats, part way down, half open
+        hdown = float(rng.uniform(0.3, 1.0))
+        per = float(rng.uniform(0.03, 0.05))
+        sl = ((y / per) % 1.0) < float(rng.uniform(0.45, 0.8))
+        m = (y > 1 - hdown) & sl
+        out = np.where(m[..., None], np.array([0.80, 0.79, 0.76]) * float(rng.uniform(0.7, 1.0)), out)
+    if rng.random() < 0.06:                                            # a plant on the sill
+        cx, w = float(rng.uniform(0.15, 0.85)), float(rng.uniform(0.08, 0.18))
+        m = ((x - cx) / w) ** 2 + (y / float(rng.uniform(0.2, 0.35))) ** 2 < 1.0
+        out = np.where((m & (nz(25) > -0.3))[..., None], np.array([0.14, 0.24, 0.10]) * (0.8 + 0.4 * nz(30))[..., None], out)
+    # the reflection: sky over the houses / trees across the street, stronger towards the top
+    sky = np.array([0.56, 0.63, 0.72]) * float(rng.uniform(0.75, 1.1))
+    refl = sky[None, None, :] * (0.65 + 0.35 * y)[..., None]
+    if rng.random() < 0.6:                                             # houses across the street (gables,
+        xs, hl = 0.0, np.zeros(TI)                                     # flat tops) and round tree crowns
+        while xs < 1.0:
+            w = float(rng.uniform(0.15, 0.45))
+            h0 = float(rng.uniform(0.15, 0.45))
+            cols_ = (x[0] >= xs) & (x[0] < xs + w)
+            if rng.random() < 0.45:                                    # a gable
+                hl[cols_] = h0 + (w / 2 - np.abs(x[0][cols_] - xs - w / 2)) * float(rng.uniform(0.4, 0.9))
+            else:
+                hl[cols_] = h0
+            xs += w
+        hc = np.array(_wpick([((0.55, 0.45, 0.40), 35), ((0.70, 0.68, 0.64), 45), ((0.45, 0.42, 0.40), 20)], rng))
+        refl = np.where((y < hl[None, :])[..., None], hc * 0.7, refl)
+        if rng.random() < 0.5:                                         # a tree in front of them
+            cx, r_ = float(rng.uniform(0.1, 0.9)), float(rng.uniform(0.12, 0.3))
+            cy = float(hl.max()) * 0.8
+            m = (x - cx) ** 2 + ((y - cy) * 1.2) ** 2 < r_ ** 2
+            refl = np.where(m[..., None], np.array([0.22, 0.28, 0.18]) * (0.85 + 0.3 * nz(12))[..., None], refl)
+    for _ in range(int(rng.integers(0, 3))):                           # a bright streak
+        off, wdt = float(rng.uniform(-0.5, 1.2)), float(rng.uniform(0.05, 0.18))
+        refl = refl + 0.12 * np.exp(-((x * 0.7 - y * 0.6 - off) / wdt) ** 2)[..., None]
+    r = float(rng.uniform(0.25, 0.6)) * (0.6 + 0.6 * y)
+    out = out * (1 - r[..., None]) + refl * r[..., None]
+    return np.clip(out * float(rng.uniform(0.9, 1.1)), 0, 1)
+
+
+def interior_material():
+    """the shared material of the views inside (one atlas image, NI x NI tiles)"""
+    name = "window_interiors"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    rng = np.random.default_rng(g.stable(name) % (2 ** 32))
+    atlas = np.ones((NI * TI, NI * TI, 4), np.float32)
+    for k in range(NI * NI):
+        i, j = k % NI, k // NI
+        atlas[j * TI:(j + 1) * TI, i * TI:(i + 1) * TI, :3] = interior_tile(rng)
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = _rgba_image(name, atlas)
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.08
+    m.diffuse_color = (0.12, 0.14, 0.16, 1.0)
+    return m
+
+
+def window_frame(kind, colour):
+    """the window's frame, casements, bars and handles with the glass cut out (glTF alphaMode MASK)"""
+    name = f"winframe_{kind}_{g.hexc(colour)}"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    alb = g._pattern(kind)[0]
+    rgba = np.ones((WN, WN, 4), np.float32)
+    rgba[..., :3] = alb(colour)[:WN, :WN]
+    rgba[..., 3] = (~alb.glass[:WN, :WN]).astype(np.float32)
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = _rgba_image(name, rgba)
+    rnd = nt.nodes.new("ShaderNodeMath")
+    rnd.operation = 'ROUND'
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(tex.outputs["Alpha"], rnd.inputs[0])
+    nt.links.new(rnd.outputs[0], bsdf.inputs["Alpha"])
+    bsdf.inputs["Roughness"].default_value = 0.35
+    for attr, val in (("blend_method", 'CLIP'), ("surface_render_method", 'DITHERED')):
+        if hasattr(m, attr):
+            try:
+                setattr(m, attr, val)
+            except (TypeError, ValueError):
+                pass
+    m.diffuse_color = (*g.lin(colour), 1.0)
+    return m
+
+
+def glazed(B, ed, o, depth, zb, wall_mat, kind, frame_c, sill_mat, key):
+    """a window: reveals (+ sill), the cut-out frame at depth, one view inside 1.5 cm behind it (key: what picks
+    the tile - the same window gets the same view every run)"""
+    fm = B.mat("bpy", frame_c, material_=window_frame(kind, frame_c))
+    g.build_opening(B, ed, o[:4], depth, zb, wall_mat, fm, sill_mat)
+    im = B.mat("bpy", (0, 0, 0), material_=interior_material())
+    r = np.random.default_rng(g.stable(*key) % (2 ** 32))
+    k = int(r.integers(NI * NI))
+    e = 0.5 / (NI * TI)
+    u0, v0 = (k % NI) / NI + e, (k // NI) / NI + e
+    u1, v1 = u0 + 1.0 / NI - 2 * e, v0 + 1.0 / NI - 2 * e
+    if r.random() < 0.5:
+        u0, u1 = u1, u0                                                # mirrored
+    t0, t1, z0, z1 = o[:4]
+    d = -ed.nout * (depth + 0.015)
+    B.face([ed.P(t0, z0) + d, ed.P(t1, z0) + d, ed.P(t1, z1) + d, ed.P(t0, z1) + d], im, want=ed.nout,
+           uv=[(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+
+
+def basement_window(B, ed, o, zg, bs, wall_mat, mats, out=0.025):
+    """a basement window in the plinth (house.py: basement): reveals in the plinth's material from its face (out in
+    front of the wall) in, the window 10 cm behind the wall (cellar_pattern), a concrete sill when it sits above the
+    ground, steel bars in front of some; 'well': a light well in front, its grating 6 cm over the ground"""
+    t0, t1, z0, z1 = o[:4]
+    W, H = (t1 - t0) * ed.L, z1 - z0
+    kind = cellar_kind(round(W / 0.05) * 0.05, round(H / 0.05) * 0.05, bs["glass"])
+    pm = B.mat(kind, bs["frame"] if bs["glass"] != "blocks" else (0.70, 0.70, 0.67), 0.35)
+    well = bs["type"] == "well"
+    g.build_opening(B, ed, o[:4], 0.10, zg, wall_mat, pm, None if well else mats["concrete"])
+    if bs.get("bars"):                                                 # Kellergitter: bars with a rail top and foot
+        bm = B.mat("railing", bs["bars_c"], material_=cutout_material("bars", bs["bars_c"], metal=0.3))
+        e = 0.04 / ed.L
+        za, zb = z0 - (0.0 if well else 0.03), z1 + 0.03
+        Lb = W + 0.08
+        B.face([ed.P(t0 - e, za, out + 0.03), ed.P(t1 + e, za, out + 0.03), ed.P(t1 + e, zb, out + 0.03),
+                ed.P(t0 - e, zb, out + 0.03)], bm, want=ed.nout, uv=[(0, 0), (Lb, 0), (Lb, 1), (0, 1)])
+    if well:                                                           # Lichtschacht: rim + grating
+        hw, dep = W / 2 + 0.14, 0.42
+        c = ed.P((t0 + t1) / 2, zg - 0.02, out + dep / 2)
+        rim = B.mat(bs["well_kind"], bs["well_c"], 0.7, textured=bs["well_kind"] == "concrete")
+        B.box(c, ed.u * hw, ed.nout * (dep / 2), Z * 0.08, rim, skip=((1, -1), (2, -1), (2, 1)))
+        gm = B.mat("grate", bs["grate_c"], 0.5, 0.6)
+        zt = zg + 0.06
+        q = [ed.P(t0, zt, out) - ed.u * 0.14, ed.P(t1, zt, out) + ed.u * 0.14,
+             ed.P(t1, zt, out + dep) + ed.u * 0.14, ed.P(t0, zt, out + dep) - ed.u * 0.14]
+        B.face(q, gm, want=Z, uv=[(0, 0), (2 * hw, 0), (2 * hw, dep), (0, dep)])
+
+
 # ----------------------------------------------------------------------------- small geometry helpers
 
 def quad(B, a, b, c, d, mat, want, uv=None):
@@ -364,13 +650,16 @@ def entrance(B, ed, o, zg, sty, rng, mats):
     t0, t1, z0, z1, _ = o
     c = ed.P((t0 + t1) / 2, 0.0)
     wid = (t1 - t0) * ed.L + 0.8
-    rise = (z0 - zg) / 3
+    ns = max(3, int(round((z0 - zg) / 0.17)))                         # 3 steps; 4-6 to a raised ground floor
+    rise = (z0 - zg) / ns
     step_m = mats["steps"]
-    for k in range(3):                                                 # stacked; the top step is the landing
-        depth = 1.0 + 0.3 * (2 - k)
+    for k in range(ns):                                                # stacked; the top step is the landing
+        depth = 1.0 + 0.3 * (ns - 1 - k)
         lo, hi = (zg - 0.1 if k == 0 else zg + rise * k), zg + rise * (k + 1)
         B.box(c + ed.nout * depth / 2 + Z * (lo + hi) / 2, ed.u * wid / 2, ed.nout * depth / 2, Z * (hi - lo) / 2,
               step_m, skip=((1, -1), (2, -1)))
+    if sty.get("handrail"):
+        stair_rail(B, ed, c, wid, ns, rise, zg, z0, sty["handrail"])
     kind = sty["canopy"]
     zc = z1 + 0.30
     if kind == "flat":
@@ -410,6 +699,38 @@ def entrance(B, ed, o, zg, sty, rng, mats):
         B.box(lb, ed.u * 0.19, ed.nout * 0.05, Z * 0.2, mats["steel" if rng.random() < 0.6 else "zinc"], skip=((1, -1),))
 
 
+def stair_rail(B, ed, c, wid, ns, rise, zg, z0, hr, H=0.90):
+    """handrails beside the entrance steps (entrance: the landing 1 m deep, steps of 30 cm): a tube H over the step
+    noses, from the wall over the landing and down the flight, on posts at the wall, the landing's edge and the
+    first step; low steps only when hr["on"] (house.P_RAIL), 4+ steps always; one side (hr["side"]) or both - both when the steps are 4 or more; under the rail hr["infill"]
+    ('none', 'mid': a second tube, 'bars': a bar panel), with 4+ steps hr["infill_high"] (never bare)"""
+    if ns < 4 and not hr.get("on", True):                              # half the low steps have none
+        return
+    m = B.mat("alu", hr["c"], 0.35, 0.6 if hr["c"][0] > 0.55 else 0.2, textured=False)
+    tube = g.round_section(0.021, 5)                                   # thin: 5 sides are enough (triangles)
+    post = g.round_section(0.02, 5) if hr["post"] == "round" else g.rect_section(0.04, 0.04)
+    run = 0.3 * (ns - 1)                                               # landing edge (1 m out) to the first nose
+    infill = hr["infill"] if ns < 4 else hr.get("infill_high", "mid")
+    bars = B.mat("railing", hr["c"], material_=cutout_material("bars", hr["c"], metal=0.3)) if infill == "bars" else None
+    sides = (-1, 1) if hr["both"] or ns >= 4 else (hr["side"],)
+    zr = lambda x: z0 + H - max(0.0, x - 1.0) * rise / 0.3            # noqa: E731  the rail over x m out
+    for sg in sides:
+        off = c + ed.u * (wid / 2 - 0.06) * sg
+        at = lambda x, z: off + ed.nout * x + Z * z                     # noqa: E731
+        xe = 1.0 + run - 0.08                                          # the last post: on the first step
+        for xa, xb in ((0.16, 1.0), (1.0, xe)):                        # the rail: over the landing, down the flight
+            B.tube(at(xa, zr(xa)), at(xb, zr(xb)), tube, m)
+        for x, zb in ((0.16, z0), (0.97, z0), (xe, zg + rise)):        # posts (the first clear of the letterbox)
+            B.tube(at(x, zb), at(x, zr(x) - 0.02), post, m)
+        if infill == "mid":
+            for xa, xb in ((0.16, 0.97), (0.97, xe)):
+                B.tube(at(xa, zr(xa) - H / 2), at(xb, zr(xb) - H / 2), tube, m)
+        elif infill == "bars":                                         # bars stay upright: u along the run
+            for xa, xb in ((0.16, 0.97), (0.97, xe)):
+                q = [at(xa, zr(xa) - H + 0.10), at(xb, zr(xb) - H + 0.10), at(xb, zr(xb) - 0.06), at(xa, zr(xa) - 0.06)]
+                B.face(q, bars, want=ed.u * sg, uv=[(0, 0), (xb - xa, 0), (xb - xa, 1), (0, 1)])
+
+
 # ----------------------------------------------------------------------------- terrace, balcony
 
 def terrace(B, ed, o, zg, z_floor, sty, rng, mats, shared_ends, rep, max_w=5.0):
@@ -431,11 +752,14 @@ def terrace(B, ed, o, zg, z_floor, sty, rng, mats, shared_ends, rep, max_w=5.0):
     kind = sty["terrace"]
     slab(B, pa, pb, ed.nout, depth, top, 0.25, mats[kind], mats["concrete"], bottom=False)
     rep["terraces"] = rep.get("terraces", 0) + 1
-    if z_floor - top > 0.12:                                           # a step from the door down to it
-        c = ed.P(tc, 0.0)
-        hi = z_floor - (z_floor - top) / 2
-        B.box(c + ed.nout * 0.2 + Z * (top + hi) / 2, ed.u * ((t1 - t0) * ed.L / 2 + 0.2), ed.nout * 0.2,
-              Z * (hi - top) / 2, mats["steps"], skip=((1, -1), (2, -1)))
+    if z_floor - top > 0.12:                                           # steps from the door down to it (one,
+        c = ed.P(tc, 0.0)                                              # more from a raised ground floor)
+        nr = max(2, int(round((z_floor - top) / 0.17)))
+        for k in range(nr - 1):
+            hi = top + (z_floor - top) * (k + 1) / nr
+            d = 0.2 + 0.15 * (nr - 2 - k)
+            B.box(c + ed.nout * d + Z * (top + hi) / 2, ed.u * ((t1 - t0) * ed.L / 2 + 0.2), ed.nout * d,
+                  Z * (hi - top) / 2, mats["steps"], skip=((1, -1), (2, -1)))
     cover = sty["terrace_cover"]
     zt = z1 + 0.35
     if cover == "awning":
@@ -600,9 +924,9 @@ def dormer(B, P, n, d, s_c, width, z_floor, kind, mats, win_kind_, frame_c, rep,
     else:
         prof = [(0.0, zt), (1.0, zt)]
     g.build_wall(B, ed, zb, prof, ops, wall_mat)
-    pm = B.mat(win_kind_, frame_c, 0.3)
     for o in ops:
-        g.build_opening(B, ed, o, 0.10, zb, wall_mat, pm, None)
+        glazed(B, ed, o, 0.10, zb, wall_mat, win_kind_, frame_c, None,
+               ("dormer", round(float(ed.a[0]), 2), round(float(ed.a[1]), 2), round(o[0], 3)))
         rep["windows"] = rep.get("windows", 0) + 1
     dist_c = (zt - zb) / max(tan_a, 0.3)                               # where the cheeks' top meets the roof
     if kind == "shed":

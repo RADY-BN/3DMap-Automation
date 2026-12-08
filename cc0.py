@@ -33,6 +33,26 @@ SETS = {
     "Bricks058": ((1.05, 1.05), "shift", 0.45, 1.0),       # anthracite clinker
     "Bricks059": ((1.05, 1.05), "shift", 0.45, 1.0),       # red brick
     "Bricks093": ((2.1, 1.05), "shift", 0.45, 1.0),        # light long-format brick
+    "Bricks009": ((1.95, 1.95), "shift", 0.45, 1.0),       # small red bricks (~5 cm courses)
+    "Bricks027": ((1.75, 1.75), "shift", 0.45, 1.0),       # blue-red mixed clinker (Blaubunt)
+    "Bricks051": ((1.25, 1.25), "shift", 0.45, 1.0),       # orange-red, wide light joints
+    "Bricks055": ((1.05, 1.05), "shift", 0.45, 1.0),       # brown-grey mixed clinker, light joints
+    "Bricks057": ((1.05, 1.05), "shift", 0.45, 1.0),       # brown clinker
+    "Bricks060": ((1.05, 1.05), "shift", 0.45, 1.0),       # white brick
+    "Bricks061": ((1.05, 1.05), "shift", 0.45, 1.0),       # grey (Kalksandstein)
+    "Bricks072": ((1.5, 0.75), "shift", 0.45, 1.0),        # yellow, large format
+    "Bricks081A": ((1.5, 1.5), "shift", 0.45, 1.0),        # yellow / orange mixed, thin format
+    "Bricks082A": ((1.5, 1.5), "shift", 0.45, 1.0),        # dark red-brown, thin format
+    "Bricks086": ((2.6, 1.3), "shift", 0.45, 1.0),         # red, thin format
+    "Bricks105": ((2.4, 1.2), "shift", 0.45, 1.0),         # beige long format
+    "Bricks008": ((1.65, 1.65), "shift", 0.5, 1.0),        # stone: light ashlar (limestone)
+    "Bricks063": ((2.4, 2.4), "shift", 0.5, 1.0),          # stone: beige slab cladding
+    "Bricks065": ((1.5, 1.5), "shift", 0.5, 1.0),          # stone: light / grey banded slabs
+    "Bricks083": ((3.0, 1.5), "shift", 0.5, 1.0),          # stone: layered limestone rubble (Bruchstein)
+    "Bricks084": ((2.4, 1.2), "shift", 0.5, 1.0),          # stone: beige rubble
+    "Bricks089": ((2.2, 1.1), "shift", 0.5, 1.0),          # stone: dark rubble (plinths)
+    "Bricks108A": ((2.4, 2.4), "shift", 0.5, 1.0),         # stone: grey limestone, squared
+    "Bricks110A": ((2.4, 2.4), "shift", 0.5, 1.0),         # stone: sandstone, squared
     "RoofingTiles011A": ((2.9, 2.9), "shift", 0.75, 1.0),  # interlocking clay tiles, red
     "RoofingTiles012A": ((2.9, 2.9), "shift", 0.75, 1.0),  # flat clay tiles
     "RoofingTiles013A": ((2.9, 2.9), "shift", 0.75, 1.0),  # glazed black tiles
@@ -48,7 +68,9 @@ SETS = {
 KINDS = {
     "plaster": ["Plaster001"], "plaster_rough": ["Plaster003"], "plaster_smooth": ["PaintedPlaster017"],
     "plinth": ["Plaster003"], "concrete": ["Concrete034"],
-    "brick": ["Bricks054", "Bricks058", "Bricks059", "Bricks093"],
+    "brick": ["Bricks054", "Bricks058", "Bricks059", "Bricks093", "Bricks009", "Bricks027", "Bricks051", "Bricks055",
+              "Bricks057", "Bricks060", "Bricks061", "Bricks072", "Bricks081A", "Bricks082A", "Bricks086", "Bricks105"],
+    "stone": ["Bricks008", "Bricks063", "Bricks065", "Bricks083", "Bricks084", "Bricks089", "Bricks108A", "Bricks110A"],
     "tiles": ["RoofingTiles011A", "RoofingTiles012A", "RoofingTiles013A", "RoofingTiles014A"],
     "tiles_pan": ["RoofingTiles014A"], "tiles_flat": ["RoofingTiles012A"], "slate": ["RoofingTiles003"],
     "siding": ["WoodSiding008"], "decking": ["Planks019"],
@@ -77,12 +99,15 @@ def _blur(a, r):
 
 
 def prepare(src):
+    """every set in SETS that has a folder in src (sets already prepared stay as they are)"""
     from PIL import Image
     src = Path(src)
     DIR.mkdir(parents=True, exist_ok=True)
-    meta = {}
+    meta = json.loads((DIR / "sets.json").read_text(encoding="utf-8")) if (DIR / "sets.json").exists() else {}
     for name, (size, mode, ao_k, _) in SETS.items():
         d = src / name
+        if not d.is_dir():
+            continue
         pick = lambda key: next(iter(sorted(d.glob(f"*_{key}.jpg"))), None)   # noqa: E731
         col = np.asarray(Image.open(pick("Color")).convert("RGB"), np.float32) / 255
         h, w = col.shape[:2]
@@ -113,7 +138,7 @@ def prepare(src):
     (DIR / "LICENCE.txt").write_text(
         "Photo materials from ambientCG.com (Lennart Demes), licensed CC0 1.0 Universal (public domain):\n"
         "free for any use, commercial too, no attribution required. https://docs.ambientcg.com/license/\n"
-        + "\n".join(f"  {n}: https://ambientcg.com/a/{n}" for n in SETS) + "\n", encoding="utf-8")
+        + "\n".join(f"  {n}: https://ambientcg.com/a/{n}" for n in SETS if n in meta) + "\n", encoding="utf-8")
 
 
 # ----------------------------------------------------------------------------- Blender side
@@ -132,24 +157,40 @@ def meta():
     return _META
 
 
+def split(kind):
+    """'brick.Bricks082A' -> ('brick', 'Bricks082A'): a kind with its set chosen (house.style_plan); 'brick' -> (.., None)"""
+    base, _, s = kind.partition(".")
+    return base, (s or None)
+
+
 def has(kind):
-    return available() and kind in KINDS and all(s in meta() for s in KINDS[kind])
+    base, s = split(kind)
+    if not available() or base not in KINDS:
+        return False
+    return (s in meta()) if s else any(x in meta() for x in KINDS[base])
+
+
+def colour_dist(n, colour):
+    m = np.asarray(meta()[n]["mean"], float)
+    c = np.asarray(colour, float)
+    dl = (lum(c[None])[0] - lum(m[None])[0]) * 2.0                     # lightness counts most, then the hue
+    ch = (c / max(c.sum(), 1e-3)) - (m / max(m.sum(), 1e-3))
+    return dl * dl + 4.0 * float(ch @ ch)
+
+
+def ranked(kind, colour):
+    """the sets of a kind, the closest to the colour first"""
+    return sorted((n for n in KINDS[split(kind)[0]] if n in meta()), key=lambda n: colour_dist(n, colour))
 
 
 def variant(kind, colour):
-    """the set of a kind whose own colour is closest to the wanted one (brick, tiles), -> (name, size_m)"""
-    sets = KINDS[kind]
-    c = np.asarray(colour, float)
-    if len(sets) == 1:
-        name = sets[0]
-    else:
-        def dist(n):
-            m = np.asarray(meta()[n]["mean"], float)
-            dl = (lum(c[None])[0] - lum(m[None])[0]) * 2.0               # lightness counts most, then the hue
-            ch = (c / max(c.sum(), 1e-3)) - (m / max(m.sum(), 1e-3))
-            return dl * dl + 4.0 * float(ch @ ch)
-        name = min(sets, key=dist)
-    return name, tuple(meta()[name]["size_m"])
+    """the set of a kind: the one chosen ('brick.Bricks082A'), else the one whose own colour is closest to the
+    wanted one (brick, tiles) -> (name, size_m)"""
+    base, s = split(kind)
+    if s is None:
+        sets = [n for n in KINDS[base] if n in meta()]
+        s = sets[0] if len(sets) == 1 else ranked(base, colour)[0]
+    return s, tuple(meta()[s]["size_m"])
 
 
 def _pixels(path, n_ch):

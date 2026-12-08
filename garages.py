@@ -581,9 +581,11 @@ class Builder:
         self.bm = bmesh.new()
         self.uv = self.bm.loops.layers.uv.new("UVMap")
         self.mats, self.mi, self.uvk = [], {}, []
+        self.kind_map = {}                      # e.g. {"brick": "brick.Bricks082A"}: the house's own brick / stone
 
     def mat(self, kind, colour, rough=0.85, metal=0.0, textured=True, material_=None):
         """material index (one material per kind and colour); material_: a ready bpy material (key: its name)"""
+        kind = self.kind_map.get(kind, kind)
         key = (kind, hexc(colour), textured) if material_ is None else ("bpy", material_.name)
         if key not in self.mi:
             self.mi[key] = len(self.mats)
@@ -795,8 +797,9 @@ def build_opening(B, ed, o, depth, zb, wall_mat, panel_mat, sill_mat=None):
     B.face([p00 + d, p10 + d, p11 + d, p01 + d], panel_mat, want=ed.nout, uv=[(0, 0), (1, 0), (1, 1), (0, 1)])
 
 
-def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLINTH_OUT):
-    """a darker base strip, out in front of the wall, broken where a door reaches the ground"""
+def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLINTH_OUT, holes=None):
+    """a darker base strip, out in front of the wall, broken where a door reaches the ground; holes: {wall:
+    [(t0, t1, z0, z1)]} - basement windows in it (their reveals through the strip are the hole's sides)"""
     n = len(Q)
     O = offset_ring(Q, [0.0 if shared[i] else out for i in range(n)])
     zlo, zhi = zg - 0.15, zg + h
@@ -815,7 +818,22 @@ def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLIN
             pb = np.array([*O[(i + 1) % n], 0.0]) if f == 1 else ed.P(f, 0.0, out)
             wa, wb = ed.P(s, 0.0), ed.P(f, 0.0)
             at = lambda p, z: np.array([p[0], p[1], z])
-            B.face([at(pa, zlo), at(pb, zlo), at(pb, zhi), at(pa, zhi)], mat, want=ed.nout)
+            cur = pa
+            for h0, h1, hz0, hz1 in sorted(q for q in (holes or {}).get(i, []) if q[0] > s + 1e-6 and q[1] < f - 1e-6):
+                p0, p1 = ed.P(h0, 0.0, out), ed.P(h1, 0.0, out)
+                w0, w1 = ed.P(h0, 0.0), ed.P(h1, 0.0)
+                za, zb = max(hz0, zlo), min(hz1, zhi)
+                B.face([at(cur, zlo), at(p0, zlo), at(p0, zhi), at(cur, zhi)], mat, want=ed.nout)
+                if za > zlo + 1e-3:
+                    B.face([at(p0, zlo), at(p1, zlo), at(p1, za), at(p0, za)], mat, want=ed.nout)
+                    B.face([at(w0, za), at(w1, za), at(p1, za), at(p0, za)], mat, want=Z)
+                if zb < zhi - 1e-3:
+                    B.face([at(p0, zb), at(p1, zb), at(p1, zhi), at(p0, zhi)], mat, want=ed.nout)
+                    B.face([at(w0, zb), at(w1, zb), at(p1, zb), at(p0, zb)], mat, want=-Z)
+                B.face([at(w0, za), at(p0, za), at(p0, zb), at(w0, zb)], mat, want=ed.u)
+                B.face([at(w1, za), at(p1, za), at(p1, zb), at(w1, zb)], mat, want=-ed.u)
+                cur = p1
+            B.face([at(cur, zlo), at(pb, zlo), at(pb, zhi), at(cur, zhi)], mat, want=ed.nout)
             B.face([at(wa, zhi), at(wb, zhi), at(pb, zhi), at(pa, zhi)], mat, want=Z)
             if s > 0:
                 B.face([at(wa, zlo), at(pa, zlo), at(pa, zhi), at(wa, zhi)], mat, want=-ed.u)
