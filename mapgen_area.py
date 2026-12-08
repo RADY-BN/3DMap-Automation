@@ -21,7 +21,9 @@ Windows Python (numpy), in the Automation folder. Results in areas\<name>\:
     census.svg         map: colour = family, code = type, black = unique (open in a browser, zoom in)
     library.json       models per type and the building each one is made from (+ the unique buildings)
     library.svg        the same map with the source buildings ringed and named (A2-1 ...)
-Downloads are kept: areas\<name>\osm.json, areas\_lod2\LoD2_32_<E>_<N>_1_NW.gml (1 km tiles).
+Downloads are kept: areas\<name>\osm.json, areas\_lod2\LoD2_32_<E>_<N>_1_NW.gml (1 km tiles), areas\<name>\alkis.json
+(NRW cadastre ALKIS: use, arcades, overhanging upper floors, passages - use_profile.py adds census "use" per
+building at the end of the census step).
 
 Steps (default: census / pick when they are not there yet or something changed; generate only when asked -
 it takes ~12 min per model on the GPU)
@@ -561,6 +563,11 @@ def census(area, adir, refresh=False):
            "streets": [{"kind": k, "name": nm, "line": [[round(x, 1), round(y, 1)] for x, y in l]}
                        for k, l, nm in streets if overlaps(bbox_of([l]), (ax0, ay0, ax1, ay1))],
            "buildings": feats}
+    try:                                                              # what each building is used for, floor by
+        import use_profile                                            # floor (OSM + ALKIS + LoD2): census "use"
+        use_profile.add(out, adir, log=log, refresh=refresh)
+    except Exception as ex:                                           # noqa: BLE001  (the census works without)
+        log(f"  use profile not made: {ex}  (later: python use_profile.py {area['name']})")
     write_json(adir / "census.json", out)
     return out
 

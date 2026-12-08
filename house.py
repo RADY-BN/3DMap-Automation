@@ -44,6 +44,11 @@ A whole area (every house, one object each, straight into the scene):  blender -
                describe.ERA_STYLE: late = 1980s-2000s, modern, postwar, rebuilt, oldtown); garages take their
                house's colours
     shops      a building with shops / offices / a pharmacy ... inside (OSM POIs): shop windows on the ground floor
+    storeys    OSM building:levels, else counted from the eaves by the building's storey model (census "use" from
+               use_profile.py, else the LoD2 use code): houses 2.8-3.1 m by era, shops / business a 3.5 m ground floor
+               + 3.15 m, public 3.45 m; drawn with a taller ground floor (3.2-4.6 m) under shop windows
+    absorbed   a house with no LoD2 part of its own inside another house's LoD2 block (one LoD2 building over
+               several OSM houses) is built with that house, not as a windowless box on its facade
 """
 import json
 import math
@@ -68,6 +73,15 @@ FRAME, DOOR, SHUTTER = (0.93, 0.93, 0.91), (0.23, 0.25, 0.27), (0.58, 0.60, 0.61
 CLINKER, CONCRETE, ANTHRACITE = (0.33, 0.23, 0.21), (0.62, 0.61, 0.58), (0.23, 0.24, 0.26)
 Z0 = 0.45                                       # ground floor above the ground (3 steps)
 DEBUG = bool(__import__('os').environ.get('HOUSE_DEBUG'))
+# storeys (when OSM has no building:levels) and their heights, by the building's storey model (use_profile.py:
+# census "use" -> storeys; without it from the LoD2 use code). Fitted on the tagged buildings of Lieth + the inner
+# ring (2026-12-08): houses by era - the old 2.8 m everywhere put one storey too many on 27 % of the inner-ring
+# houses; shops / business (fn 1100 / 2000) a taller ground floor - 61 % exact instead of 53 % (one too many: 34 % ->
+# 20 %); public 3.45 m - 64 % exact instead of 42 %
+STOREY_RES = {"late": 2.8, "modern": 2.8, "de": 2.8, "oldtown": 2.9, "postwar": 3.0, "rebuilt": 3.1}
+STOREY_RES_CAP = {"late": 3.1, "modern": 3.1, "de": 3.1}            # drawn at most (other eras 3.4 m)
+STOREY_SHOP = (3.5, 3.15)                                           # ground floor, storeys above (counting)
+STOREY_PUBLIC, STOREY_PARKING = 3.45, 2.9
 # windows, doors: window_set() / DOOR_SIZE below (the house's own set, from its style)
 
 
@@ -236,8 +250,111 @@ def build_wall_zoned(B, ed, zb, prof, openings, zones):
                     B.face([ed.P(t, zz) for t, zz in pc], mat, want=ed.nout)
 
 
+SHOP_GF = ("shop", "food", "shop2", "office")                     # use profile ground floors that get a shop front
+
+
+def street_facing(ed, streets, reach=(1.5, 4.0, 7.0, 10.0, 14.0), near=3.0):
+    """a street runs in front of the wall (within 14 m out from it); streets: [(n, 2) arrays] in the house frame"""
+    if not streets:
+        return False
+    P = np.array([ed.P(t, 0.0, d)[:2] for t in (0.2, 0.5, 0.8) for d in reach])
+    for S in streets:
+        a, b = S[:-1], S[1:]
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(1), 1e-9)
+        t = np.clip(((P[:, None, :] - a[None]) * ab[None]).sum(2) / l2[None], 0, 1)
+        d = np.hypot(*(P[:, None, :] - a[None] - t[..., None] * ab[None]).transpose(2, 0, 1))
+        if float(d.min()) < near:
+            return True
+    return False
+
+
+def part_stretches(ed, R, d_min=0.6, d_max=4.0, step=0.25, clip=False):
+    """where a building part (ALKIS: an overhang, an arcade, a passage; R: its ring in the house frame) runs along
+    the wall, and how deep into the house it goes -> [(s0, s1, depth)] metres along the wall. Deeper than d_max (or
+    than the stretch is long: the wall only meets the end of a strip that runs along another wall): left out, or
+    cut to d_max (clip: passages)"""
+    L = ed.L
+    if L < 1.0:
+        return []
+    ts = np.arange(step / 2, L, step)
+    pts = np.array([ed.P(t / L, 0.0, -0.15)[:2] for t in ts])
+    ins = inside_np(pts[:, 0], pts[:, 1], R)
+    out, k = [], 0
+    while k < len(ts):
+        if not ins[k]:
+            k += 1
+            continue
+        j = k
+        while j + 1 < len(ts) and ins[j + 1]:
+            j += 1
+        s0, s1 = max(0.0, ts[k] - step / 2), min(L, ts[j] + step / 2)
+        if s1 - s0 >= 1.2:
+            ds = []
+            for t in np.linspace(s0 + 0.2, s1 - 0.2, 5):
+                d = 0.15
+                while d < d_max + 0.5:
+                    p = ed.P(t / L, 0.0, -(d + 0.05))[:2]
+                    if not inside_np(np.array([p[0]]), np.array([p[1]]), R)[0]:
+                        break
+                    d += 0.1
+                ds.append(d)
+            dd = float(np.median(ds))
+            if dd >= d_min and (clip or (dd <= d_max and dd <= s1 - s0)):
+                out.append((float(s0), float(s1), min(dd, d_max)))
+        k = j + 1
+    return out
+
+
+def recess_reveal(B, ed, o, d, wall_m, top_m):
+    """the sides and the ceiling of a recess / passage (o: t0, t1, z0, z1) d deep, no back"""
+    t0, t1, z0, z1 = o[:4]
+    dv = -ed.nout * d
+    p00, p10, p11, p01 = ed.P(t0, z0), ed.P(t1, z0), ed.P(t1, z1), ed.P(t0, z1)
+    B.face([p00, p01, p01 + dv, p00 + dv], wall_m, want=ed.u)
+    B.face([p10, p11, p11 + dv, p10 + dv], wall_m, want=-ed.u)
+    B.face([p01, p11, p11 + dv, p01 + dv], top_m, want=-Z)
+
+
+def storey_model(f):
+    """res | shop | public | parking: from the use profile (use_profile.py), else from the LoD2 use code"""
+    m = (f.get("use") or {}).get("storeys")
+    if m:
+        return m
+    fn = (f.get("fn") or "").split("_")[-1]
+    return "shop" if fn in ("1100", "2000") else ("public" if fn.startswith("3") else "res")
+
+
+def count_storeys(model, eaves, z0f, pitched, era):
+    """storeys from the height of the eaves above the ground (OSM without building:levels)"""
+    knee = 1.0 if pitched else 0.35
+    if model == "shop":
+        g_, u_ = STOREY_SHOP
+        h = eaves - knee
+        return max(1, 1 + int(round((h - g_) / u_))) if h > g_ + 1.5 else max(1, int(round(h / u_)))
+    if model == "public":
+        return max(1, int(round((eaves - Z0 - knee) / STOREY_PUBLIC)))
+    if model == "parking":
+        return max(1, int(round((eaves - knee) / STOREY_PARKING)))
+    return max(1, int(round((eaves - z0f - knee) / STOREY_RES.get(era, 2.8))))
+
+
+def storey_heights(model, levels, wall, era, lo, shop):
+    """-> (ground storey, storeys above) in metres; wall: from the ground floor up to the eaves less the knee wall.
+    A shop ground floor is taller (3.2-4.6 m); the storeys above share the rest (2.7-3.6 m)"""
+    if model == "shop" and shop:
+        if levels == 1:
+            gf = float(np.clip(wall, 2.6, 4.6))
+            return gf, gf
+        up = float(np.clip((wall - 3.6) / (levels - 1), 2.7, 3.6))
+        return float(np.clip(wall - (levels - 1) * up, 3.2, 4.6)), up
+    cap = {"public": 4.0, "parking": 3.2, "shop": 3.6}.get(model, STOREY_RES_CAP.get(era, 3.4))
+    fh = float(np.clip(wall / levels, lo, cap))
+    return fh, fh
+
+
 def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, main=True, cover=None, shop=False,
-                chimney_p=1.0, ring=None, upper=None, basement=None):
+                chimney_p=1.0, ring=None, upper=None, basement=None, streets=None):
     """f: census building; lod2: compact LoD2 building (or one part of it: {"ground", "roofs", "zg"});
     nbr_rings: neighbours' outlines (UTM; other parts of the same building too); origin (E, N, H)
     cols: the house's style (style_plan: colours, facade, windows, door, canopy, terrace, balcony, dormers, PV)
@@ -247,8 +364,18 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     shop: shop windows on the ground floor (not at the back); ring: the ground ring to use (default: the longest)
     upper: the set-back top storey of a flat roof (massing.py), built on the roof terrace: {"lower": the ring under it}
     basement: basement windows (style_plan, fitted to the building in build_area: basement_fit) or None
+    streets: street lines near the house ([(n, 2)] in its frame): which walls face a street (shop fronts, no
+    balconies to the street)
+    The use profile (census "use", use_profile.py) decides: shop fronts on the street walls (gf shop / food / shop2 /
+    office), balconies (any / back: not to the street / none), house door or a glass entrance at street level,
+    terrace and basement windows only for houses and flats
     -> (bmesh Builder, report)"""
     sty = cols
+    use = f.get("use") or {}
+    if use and not use.get("house_door", True) and use.get("kind") != "landmark":   # a business entrance
+        r_ = np.random.default_rng(g.stable(f["osm"], seed, "biz_door") % (2 ** 32))
+        sty = dict(cols, door=wpick([("glass_side", 45), ("glass", 30), ("glass_top", 25)], r_),
+                   canopy=wpick([("glass", 45), ("flat", 35), ("none", 20)], r_), handrail=None)
     E0, N0, H0 = origin
     wz = getattr(B, "weather", None)                                   # weathering charts (weather.py), if on
     rnd = np.random.default_rng(g.stable(f["osm"], seed, "house", main) % (2 ** 32))
@@ -275,10 +402,16 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     top_z = roof.top() - zg
     tags = f.get("tags", {}) if main else {}
     z0f = Z0 if upper is None else 0.0                                 # the top storey stands on the terrace
+    gfm = use.get("gf") if use and upper is None else None
+    shopfront = bool(shop and gfm in SHOP_GF)                          # (without a use profile: the old SHOP windows)
+    if upper is None and use and (shopfront or (not use.get("house_door", True) and
+                                                use.get("kind") not in ("public", "landmark"))):
+        z0f = 0.06                                                     # shops, offices: the floor at street level
+    model, era_s = storey_model(f), sty.get("style")
     try:
         levels = max(1, int(float(tags.get("building:levels"))))
     except (TypeError, ValueError):
-        levels = max(1, int(round((eaves_z - z0f - (1.0 if pitched else 0.35)) / 2.8)))
+        levels = count_storeys(model, eaves_z, z0f, pitched, era_s)
     if upper is not None:
         levels = 1
     try:
@@ -290,9 +423,13 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     bsm = basement if upper is None and not shop else None
     if bsm is not None:                                                # a raised ground floor (storeys: as before)
         z0f = bsm["z0"]
-    fh = float(np.clip((eaves_z - z0f - knee) / levels, RAISED_FH if bsm and bsm["type"] == "raised" else 2.6, 3.1))
-    floors = [zg + z0f + i * fh for i in range(levels)]
-    attic = [zg + z0f + levels * fh + i * 2.65 for i in range(roof_levels)]
+    gfh, fh = storey_heights(model, levels, eaves_z - z0f - knee, era_s,
+                             RAISED_FH if bsm and bsm["type"] == "raised" else 2.6, shop and upper is None)
+    floors = [zg + z0f] + [zg + z0f + gfh + i * fh for i in range(levels - 1)]     # the bottom of each storey
+
+    def storey_h(k):
+        return gfh if k == 0 else fh
+    attic = [floors[-1] + storey_h(levels - 1) + i * 2.65 for i in range(roof_levels)]
     if front is None:
         front = np.array([math.sin(math.radians(f.get("front_deg") or 180)), math.cos(math.radians(f.get("front_deg") or 180))])
     score = [float(ed.nout[:2] @ front) for ed in edges]
@@ -341,7 +478,8 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     roof_mat_ = B.mat(sty["roof_kind"], sty["roof"], 0.7)
     fascia = B.mat(sty["fascia_kind"], sty["fascia"], 0.6)
     mats["tiles"], mats["fascia"] = roof_mat_, fascia
-    rep = {"levels": levels, "roof_levels": roof_levels, "storey_m": round(fh, 2), "windows": 0, "doors": 0,
+    rep = {"levels": levels, "roof_levels": roof_levels, "storey_m": round(fh, 2), "ground_storey_m": round(gfh, 2),
+           "storey_model": model, "windows": 0, "doors": 0,
            "roof_windows": 0, "shared_walls": int(sum(shared))}
     if pitched:
         profs = [[(t, z - 0.05) for t, z in g.wall_top(e.a, e.b, roof, zg + eaves_z)] for e in edges]
@@ -525,6 +663,8 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
         zt_c = [roof.z(*q) or zg + eaves_z for q in g.offset_ring(Qc, [-0.05] * len(Qc))]
 
     def piece_prof(i, pc):
+        if pc.get("kind") == "recess":
+            return pc["prof"]
         if pc["plain"] and top is None:
             return profs[i]
         if pitched:
@@ -544,9 +684,138 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
     shop_spans, plinth_holes = [], {}
     terrace_door, balcony_doors, balc_w = None, [], {}
     want_balc = sty["balcony_p"] > 0 and rnd.random() < sty["balcony_p"]
+    balc_rule = use.get("balconies", "any") if use else "any"
+    if balc_rule == "none":
+        want_balc = False
+    house_like = not use or use.get("kind") in ("residential", "mixed")
+    st_wall = [bool(streets is not None and not shared[i] and edges[i].L >= 2.0 and street_facing(edges[i], streets))
+               for i in range(n)]
+    sf_walls = set()
+    if shopfront:                                                      # the walls that get a shop front
+        sf_walls = {i for i in range(n) if not shared[i] and edges[i].L >= 2.5 and
+                    (st_wall[i] or i == i_front or (streets is None and score[i] >= 0.6))}
+    hd_wall = max(sf_walls, key=lambda i: score[i]) if sf_walls and main and use.get("house_door") and \
+        use.get("upper") == "flats" else None
+    shop_units, shop_meta = [], {}
+    rec, pas, rc_info = {}, {}, {}                                     # ALKIS overhangs / arcades, passages
+    if upper is None and use and levels >= 2:
+        polys_r = [(p["kind"], np.asarray(p["ring"], float)[:, :2] - (E0, N0)) for p in use.get("parts", [])
+                   if p.get("kind") in ("overhang", "arcade") and p.get("inside", 0) >= 0.6]
+        polys_p = [np.asarray(p["ring"], float)[:, :2] - (E0, N0) for p in use.get("parts", [])
+                   if p.get("kind") == "passage"]
+        for line in use.get("passages", []) or []:                    # OSM passages: 3 m wide bands
+            P_ = np.asarray(line, float)[:, :2] - (E0, N0)
+            if any(inside_np(P_[:, 0], P_[:, 1], R_).any() for R_ in polys_p):
+                continue
+            for a_, b_ in zip(P_[:-1], P_[1:]):
+                u_ = b_ - a_
+                l_ = float(np.hypot(*u_))
+                if l_ < 0.5:
+                    continue
+                u_ = u_ / l_
+                v_ = np.array([-u_[1], u_[0]]) * 1.5
+                polys_p.append(np.array([a_ + v_ - u_ * 0.5, b_ + v_ + u_ * 0.5, b_ - v_ + u_ * 0.5, a_ - v_ - u_ * 0.5]))
+        for i in range(n):
+            if shared[i] or edges[i].L < 2.0:
+                continue
+            p_ = sorted(x for R_ in polys_p for x in part_stretches(edges[i], R_, d_min=1.0, d_max=12.0, clip=True))
+            r_ = sorted((s0, s1, d, k) for k, R_ in polys_r for s0, s1, d in part_stretches(edges[i], R_, d_max=4.5)
+                        if all(s1 <= p[0] or s0 >= p[1] for p in p_))
+            if p_:
+                pas[i] = p_
+            if r_:
+                rec[i] = r_
+    z_cut = (floors[1] - 0.25) if levels >= 2 else None               # recesses / passages: up to the slab
+
+    def shop_layout(i, ed):
+        """the ground floor of a street wall as shop fronts: glass between narrow piers, a glass door per shop
+        (at the OSM entrance when there is one), the door to the flats above at one end, a band for the sign
+        over the glass; shop2: the first floor in glass too -> openings (t0, t1, z0, z1, kind SF / SD / DOOR)"""
+        L = ed.L
+        a, b = max(0.35, trim[i][0] + 0.35), L - max(0.35, trim[i][1] + 0.35)
+        if b - a < 2.0:
+            return []
+        rr = np.random.default_rng(g.stable(f["osm"], seed, "shopfront", i, main) % (2 ** 32))
+        zf = floors[0]
+        two = gfm == "shop2" and levels >= 2
+        z_gf_top = floors[1] if levels >= 2 else zf + gfh
+        band = float(np.clip(gfh * 0.18, 0.45, 0.8))
+        z_glass = (z_gf_top - 0.35) if two else min(zf + gfh - band, zf + 3.6)
+        z_glass = max(z_glass, zf + 2.3)
+        if z_glass > g.prof_min(profs[i], a / L, b / L) - 0.3:
+            return []
+        out, hd = [], None
+        if i == hd_wall:                                               # the door to the flats above
+            cand = [e for e in sorted(ents.get(i, [])) if a + dw / 2 <= e <= b - dw / 2]
+            x = min(cand, key=lambda e: min(e - a, b - e)) if cand else \
+                ((a + dw / 2 + 0.1) if rr.random() < 0.5 else (b - dw / 2 - 0.1))
+            hd = (x - dw / 2, x + dw / 2)
+            out.append((hd[0] / L, hd[1] / L, zf, zf + dh, "DOOR"))
+        spans = [(a, b)] if hd is None else [(a, hd[0] - 0.45), (hd[1] + 0.45, b)]
+        for s0, s1, _ in pas.get(i, []):                               # no shop where a passage goes through
+            spans = [q for sa, sb in spans for q in ((sa, min(sb, s0 - 0.3)), (max(sa, s1 + 0.3), sb)) if q[1] > q[0]]
+        for s0, s1, _, _ in rec.get(i, []):                            # a shop is either under the overhang or not
+            spans = [q for sa, sb in spans for q in ((sa, min(sb, s0 - 0.1)), (max(sa, s0 + 0.1), min(sb, s1 - 0.1)),
+                                                      (max(sa, s1 + 0.1), sb)) if q[1] > q[0] + 0.05]
+        po = use.get("pois") or {}
+        if gfm == "office":
+            cats = [("office", 1)]
+        elif use.get("vacant"):
+            cats = [("vacant", 1)]
+        else:
+            cats = [("shop", po.get("shop", 0) + po.get("big", 0) + 0.5 * (gfm != "food")),
+                    ("food", po.get("food", 0) + 0.5 * (gfm == "food")), ("vacant", 0.5 * po.get("vacant", 0))]
+        for sa, sb in spans:
+            if sb - sa < 1.6:
+                continue
+            ulen = float(rr.uniform(14.0, 30.0)) if two else float(rr.uniform(6.0, 11.0))
+            nu = max(1, int(round((sb - sa) / ulen)))
+            cut = np.linspace(sa, sb, nu + 1)
+            for k in range(nu):
+                ua, ub = cut[k] + (0.25 if k else 0.0), cut[k + 1] - (0.25 if k < nu - 1 else 0.0)
+                us = hp.shop_unit_style(rr, wpick(cats, rr))
+                sdw = 1.8 if ub - ua >= 6.0 and rr.random() < 0.3 else 1.1
+                pts = [e for e in ents.get(i, []) if ua + sdw / 2 + 0.2 <= e <= ub - sdw / 2 - 0.2 and
+                       (hd is None or abs(e - (hd[0] + hd[1]) / 2) > 1.5)]
+                if pts:
+                    xd = pts[0]
+                elif ub - ua < sdw + 1.0:
+                    xd = (ua + ub) / 2
+                else:
+                    xd = wpick([(ua + sdw / 2 + 0.3, 1), ((ua + ub) / 2, 1), (ub - sdw / 2 - 0.3, 1)], rr)
+                zd = min(z_glass, zf + 3.0)
+                o = (max(ua, xd - sdw / 2) / L, min(ub, xd + sdw / 2) / L, zf, zd, "SD")
+                out.append(o)
+                shop_meta[o] = (us, hp.shop_kind(round((o[1] - o[0]) * L, 2), round(zd - zf, 2), 2 if sdw > 1.5 else 1,
+                                                 2.3 if zd - zf > 2.7 else 0.0, door=True))
+                for pa, pb in ((ua, xd - sdw / 2 - 0.2), (xd + sdw / 2 + 0.2, ub)):
+                    if pb - pa < 0.8:
+                        continue
+                    nseg = int(math.ceil((pb - pa) / 3.2))
+                    pw = (pb - pa - (nseg - 1) * 0.35) / nseg
+                    if pw < 0.8:
+                        nseg, pw = 1, pb - pa
+                    for j in range(nseg):
+                        x0 = pa + j * (pw + 0.35)
+                        z0 = zf + us["riser"]
+                        rows = [(z0, z_glass)]
+                        if two:                                        # the first floor: glass too
+                            rows.append((floors[1] + 0.15, floors[1] + min(fh, 4.2) - 0.55))
+                        for zz0, zz1 in rows:
+                            if zz1 - zz0 < 0.8:
+                                continue
+                            o = (x0 / L, (x0 + pw) / L, zz0, zz1, "SF")
+                            out.append(o)
+                            shop_meta[o] = (us, hp.shop_kind(round(pw, 2), round(zz1 - zz0, 2), max(1, int(round(pw / 1.6))),
+                                                             2.3 if (us["transom"] and zz1 - zz0 > 2.8) else 0.0))
+                z_sign = (floors[1] + min(fh, 4.2) - 0.55) if two else z_glass
+                z_band = (floors[2] if two and levels >= 3 else (floors[1] + fh if two else z_gf_top)) - 0.08
+                shop_units.append((i, ua / L, ub / L, z_sign, min(z_band, g.prof_min(profs[i], ua / L, ub / L) - 0.2), us,
+                                   z_glass, xd / L))
+        return out
     for i, ed in enumerate(edges):
         prof = profs[i]
-        ops = []
+        ops, extra = [], []
         if shared[i] and cover is not None:                            # a party wall inside the neighbour: skip
             ts = sorted({0.02, 0.5, 0.98} | {min(max(t, 0.02), 0.98) for t, _ in prof})
             zc = [cover(*ed.P(t, 0.0, 0.2)[:2]) for t in ts]
@@ -561,13 +830,21 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                 fl, kind = q["fl"], q["kind"]
                 if fl >= levels:
                     continue
-                zf = floors[int(fl)] + (fh / 2 if fl % 1 else 0.0)
-                if shop and int(fl) == 0 and fl % 1 == 0 and role != "back" and kind not in ("DOOR",) and ed.L >= 3.4:
+                if sf_walls and (kind == "DOOR" or (i in sf_walls and fl < (2 if gfm == "shop2" else 1))):
+                    continue                                           # the shop front (shop_layout) instead
+                zf = floors[int(fl)] + (storey_h(int(fl)) / 2 if fl % 1 else 0.0)
+                if shop and not sf_walls and int(fl) == 0 and fl % 1 == 0 and role != "back" and kind not in ("DOOR",) \
+                        and ed.L >= 3.4:
                     kind = "SHOP"
                 elif kind == "W3" and fl == 0 and sty["win"]["tall_ground"] and role != "front":
                     kind = "TG"
-                elif q["sym"] == "P" and fl == 1 and want_balc and not flats and role == "back":
+                elif q["sym"] == "P" and fl == 1 and want_balc and not flats and role == "back" and \
+                        not (balc_rule == "back" and st_wall[i]):
                     kind = "T2"                                        # a balcony on the garden side
+                if kind == "T2" and fl >= 1 and (balc_rule == "none" or (balc_rule == "back" and st_wall[i])):
+                    kind = "W3"                                        # no balcony here (use profile)
+                elif kind in ("T2", "TG") and fl < 1 and not house_like:
+                    kind = "W3"                                        # no garden door on an office / shop
                 if kind == "DOOR":
                     tcd = min(max(q["x"] / ed.L, (0.3 + dw / 2) / ed.L), 1 - (0.3 + dw / 2) / ed.L)
                     o = (tcd - dw / 2 / ed.L, tcd + dw / 2 / ed.L, zf, zf + dh, "DOOR")
@@ -589,6 +866,54 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     ops.append(o)
                     if q.get("balc_w"):
                         balc_w[o] = (q["balc_w"], q["balc_c"] / ed.L)
+            if i in sf_walls:                                          # shop front on the ground floor
+                for o in shop_layout(i, ed):
+                    if not blocked(ed, o) and all(o[0] > r[1] + 0.05 / ed.L or o[1] < r[0] - 0.05 / ed.L or
+                                                  o[2] > r[3] + 0.1 or o[3] < r[2] - 0.1 for r in ops):
+                        ops.append(o)
+            if (i in pas or i in rec) and z_cut is not None:          # passages through, recesses (ALKIS)
+                keep, moved = [], {r: [] for r in rec.get(i, [])}
+                for o in ops:
+                    low = o[2] < z_cut - 0.05
+                    x0, x1 = o[0] * ed.L, o[1] * ed.L
+                    if low and any(x0 < s1 + 0.25 and x1 > s0 - 0.25 for s0, s1, _ in pas.get(i, [])):
+                        continue
+                    tgt = None
+                    for r in rec.get(i, []):
+                        if low and x0 < r[1] and x1 > r[0]:
+                            tgt = r if (x0 >= r[0] - 1e-6 and x1 <= r[1] + 1e-6) else "drop"
+                            break
+                    if tgt is None:
+                        keep.append(o)
+                    elif tgt != "drop":
+                        moved[tgt].append(o)
+                ops = keep
+                for s0, s1, d in pas.get(i, []):
+                    o_ = (s0 / ed.L, s1 / ed.L, zg, min(z_cut, zg + z0f + 4.2), "PS")
+                    ops.append(o_)
+                    rc_info[o_] = (d, "passage")
+                    rep["passages"] = rep.get("passages", 0) + 1
+                for r in rec.get(i, []):
+                    s0, s1, d, rk = r
+                    o_ = (s0 / ed.L, s1 / ed.L, zg, z_cut, "RC")
+                    ops.append(o_)
+                    rc_info[o_] = (d, rk)
+                    rep[rk + "s"] = rep.get(rk + "s", 0) + 1
+                    er = g.Edge(ed.P(s0 / ed.L, 0.0, -d)[:2], ed.P(s1 / ed.L, 0.0, -d)[:2])
+                    sub = []
+                    for o in moved[r]:
+                        q_ = ((o[0] * ed.L - s0) / er.L, (o[1] * ed.L - s0) / er.L) + tuple(o[2:])
+                        if o in shop_meta:
+                            shop_meta[q_] = shop_meta[o]
+                        sub.append(q_)
+                    extra.append({"edge": er, "kind": "recess", "plain": False, "ops": sub, "ci": None,
+                                  "prof": [(0.0, z_cut), (1.0, z_cut)]})
+                    for k_, su in enumerate(shop_units):               # its shops: signs onto the back wall
+                        if not isinstance(su[0], g.Edge) and su[0] == i and su[1] * ed.L >= s0 - 1e-6 and \
+                                su[2] * ed.L <= s1 + 1e-6:
+                            shop_units[k_] = (er, (su[1] * ed.L - s0) / er.L, (su[2] * ed.L - s0) / er.L, su[3],
+                                              min(su[4], z_cut - 0.05), dict(su[5], awning_p=0.0, blade_p=0.0), su[6],
+                                              (su[7] * ed.L - s0) / er.L)
             for zf in attic:                                           # roof storeys: windows in the gables
                 w, h, sill, _, _, _ = WIN["W2"]
                 iv = feasible(prof, zf + sill + h + 0.3, 0.6, ed.L)
@@ -605,7 +930,7 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     if o and g.prof_min(prof, o[0], o[1]) >= o[3] + 0.3 and not blocked(ed, o):
                         ops.append(o)
             if pitched:                                                # a small window in the gable peak
-                zp = (attic[-1] + 2.65) if attic else (floors[-1] + fh)
+                zp = (attic[-1] + 2.65) if attic else (floors[-1] + storey_h(levels - 1))
                 tpk = max(prof, key=lambda p: p[1])[0]
                 o = win("P", tpk, ed, zp + 0.2, ops)
                 if o and g.prof_min(prof, o[0], o[1]) >= o[3] + 0.35 and not blocked(ed, o) and \
@@ -614,10 +939,12 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
             if bsm is not None:                                        # basement windows in the plinth
                 ops += cellar(i, ed, ops)
         ped = ed
-        for pc in per_edge[i]:                                         # the wall's pieces (massing.py)
+        for pc in per_edge[i] + extra:                                 # the wall's pieces (massing.py) + recesses
             ed = pc["edge"]
             prof = piece_prof(i, pc)
-            if pc["plain"]:
+            if pc.get("kind") == "recess":                             # the ground floor's wall under an overhang
+                pops = pc["ops"]
+            elif pc["plain"]:
                 pops = ops
             elif pc["kind"] == "main":                                 # openings onto their piece
                 L_, s0_, s1_ = ped.L, pc["s0"], pc["s1"]
@@ -632,12 +959,18 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                         if o in balc_w:
                             bw_, bc_ = balc_w[o]
                             balc_w[q_] = (bw_, (bc_ * L_ - s0_) / (s1_ - s0_))
+                        if o in shop_meta:
+                            shop_meta[q_] = shop_meta[o]
+                        if o in rc_info:
+                            rc_info[q_] = rc_info[o]
             else:
                 pops = []
             pw_m = accent_m if accent_m is not None and pc.get("span") and \
                 pc["span"][1] - pc["span"][0] <= 0.45 * ped.L else wall_m      # a narrow bay only
             geo = [(o[0], o[1], o[2], o[3]) for o in pops]
-            shop_spans += [(pc["ci"], (o[0], o[1])) for o in pops if o[4] == "SHOP"]
+            if pc.get("ci") is not None:
+                shop_spans += [(pc["ci"], (o[0], o[1])) for o in pops if o[4] == "SHOP" or
+                               (o[4] in ("SF", "SD", "DOOR", "RC", "PS") and o[2] < zg + z0f + 0.6)]
             zones = zones_for(prof, pw_m)
             build_wall_zoned(B, ed, zg, prof, geo, zones)
             if wz is not None:
@@ -654,6 +987,30 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                     hp.basement_window(B, ed, o, zg, bsm, plinth_m, mats)
                     plinth_holes.setdefault(pc["ci"], []).append(tuple(o[:4]))
                     rep["basement_windows"] = rep.get("basement_windows", 0) + 1
+                    continue
+                if kind in ("RC", "PS"):                               # under an overhang / arcade; a passage
+                    d_, rk_ = rc_info.get(o, (1.5, "overhang"))
+                    top_m = B.mat("plaster_smooth", shade(sty["wall"], 0.92), 0.85)
+                    recess_reveal(B, ed, o, d_, pw_m, top_m)
+                    if kind == "PS":                                   # the far end of the passage: dark
+                        dv = -ed.nout * d_
+                        B.face([ed.P(o[0], o[2]) + dv, ed.P(o[1], o[2]) + dv, ed.P(o[1], o[3]) + dv, ed.P(o[0], o[3]) + dv],
+                               B.mat("plaster_smooth", (0.10, 0.10, 0.11), 0.9, textured=False), want=ed.nout)
+                    elif rk_ == "arcade":                              # columns on the wall line
+                        span_ = (o[1] - o[0]) * ed.L
+                        nc = max(0, int(round(span_ / 3.6)) - 1)
+                        for c_ in range(1, nc + 1):
+                            tc_ = o[0] + (o[1] - o[0]) * c_ / (nc + 1)
+                            cc = ed.P(tc_, (o[2] + o[3]) / 2, -0.22)
+                            B.box(cc, ed.u * 0.2, ed.nout * 0.2, Z * (o[3] - o[2]) / 2, pw_m, skip=((2, -1), (2, 1)))
+                    continue
+                if kind in ("SF", "SD"):                               # shop window / shop door
+                    us_, fk_ = shop_meta[o]
+                    hp.shop_glazed(B, ed, o, 0.16, zg, pw_m, fk_, us_["frame"], us_["cat"],
+                                   (f["osm"], main, round(float(ed.a[0]), 2), round(float(ed.a[1]), 2), round(o[0], 4),
+                                    round(o[2], 2)))
+                    rep["shop_windows" if kind == "SF" else "shop_doors"] = \
+                        rep.get("shop_windows" if kind == "SF" else "shop_doors", 0) + 1
                     continue
                 if kind == "DOOR":
                     door_m = B.mat(hp.door_kind(dstyle, dw, dh), sty["door_c"], 0.5)
@@ -683,7 +1040,8 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                           ed.P(o[0], o[2] + 0.95, 0.06)]
                     B.face(q4, jm, want=ed.nout, uv=[(0, 0), (L_, 0), (L_, 1), (0, 1)])
                     rep["juliet"] = rep.get("juliet", 0) + 1
-                elif kind in ("T2", "TG") and i == i_back and terrace_door is None and main and o[2] < zg + z0f + 0.3:
+                elif kind in ("T2", "TG") and i == i_back and terrace_door is None and main and o[2] < zg + z0f + 0.3 \
+                        and house_like:
                     terrace_door = (i, o, ed)
                 if sty["surround"] is not None and kind in ("W2", "W1", "TG", "T2") and \
                         (base_m is None or o[2] > z_base):                 # window surround (Faschen)
@@ -717,11 +1075,24 @@ def build_house(f, lod2, nbr_rings, origin, cols, seed=0, front=None, B=None, ma
                         for a0, a1 in ((o[0] - lw, o[0] - 0.004), (o[1] + 0.004, o[1] + lw)):
                             B.face([ed.P(a0, o[2], 0.03), ed.P(a1, o[2], 0.03), ed.P(a1, o[3], 0.03), ed.P(a0, o[3], 0.03)],
                                    km, want=ed.nout, uv=[(0, 0), (1, 0), (1, 1), (0, 1)])
+    seat_left = 6 if use.get("seating") and main else 0               # cafe tables: on the main street wall only
+    i_seat = max(sf_walls, key=lambda i: (st_wall[i], score[i])) if sf_walls else None
+    for i_, ta_, tb_, zs_, zb_, us_, zgl_, td_ in shop_units:          # signs, awnings, cafe tables
+        ed_ = i_ if isinstance(i_, g.Edge) else edges[i_]             # (a shop under an overhang: its back wall)
+        n_seat = seat_left if (i_ == i_seat or isinstance(i_, g.Edge)) and us_["cat"] == "food" else 0
+        hp.shop_dress(B, ed_, ta_, tb_, zs_, zb_, us_, zg, mats,
+                      np.random.default_rng(g.stable(f["osm"], seed, "shopdress", round(float(ed_.a[0]), 2),
+                                                     round(ta_, 3), main) % (2 ** 32)),
+                      rep, seating=n_seat, z_awn=zgl_, t_door=td_)
+        seat_left -= min(n_seat, max(1, int((tb_ - ta_) * ed_.L / 1.9))) if n_seat else 0
     edges_c = [pc["edge"] for pc in flat_pcs]
     shared_c = [pc["shared"] for pc in flat_pcs]
     ground_open = {k: [] for k in range(len(flat_pcs))}
     for k, sp in shop_spans:
         ground_open[k].append(sp)
+    for i in sf_walls:                                                 # a shop front: no plinth along the wall
+        for pc in per_edge[i]:
+            ground_open[pc["ci"]].append((0.0, 1.0))
     if upper is None:
         g.build_plinth(B, Qc, edges_c, shared_c, ground_open, zg, plinth_m, h=z0f, out=0.025, holes=plinth_holes)
 
@@ -877,9 +1248,7 @@ def terrace_roof(B, Q, z_cap, z_floor, shared, floor_mat, cap_mat):
             B.face([at(O[i], z_cap), at(O[j], z_cap), at(O[j], z_cap - g.CAP_SKIRT), at(O[i], z_cap - g.CAP_SKIRT)],
                    cap_mat, want=ed.nout)
         B.face([at(I[i], z_cap), at(I[j], z_cap), at(I[j], z_floor), at(I[i], z_floor)], floor_mat, want=-ed.nout)
-    f_ = B.face([at(I[i], z_floor) for i in range(n)], floor_mat, want=Z)
-    if f_ is not None and n > 4:
-        g.bmesh.ops.triangulate(B.bm, faces=[f_], quad_method='BEAUTY', ngon_method='BEAUTY')
+    g.fill(B, [at(Q[i], z_floor) for i in range(n)], floor_mat)      # on the wall ring, edge under the parapet
 
 
 def party_over_terrace(B, Q, edges, shared, U, z_cap, cover, mat, step=0.25):
@@ -1182,7 +1551,41 @@ def assign_parts(buildings, lod2s, min_share=0.4, step=0.5):
     return out, rest
 
 
-def basement_fit(f, part, bsm):
+def absorbed_by(buildings, parts_of, share=0.6, step=0.5):
+    """census buildings that got no LoD2 part of their own but stand inside another building's part: one LoD2
+    building over several OSM houses goes whole to the house covering most of it (assign_parts), which builds the
+    whole block -> {osm: that house}. Built as well, they put a windowless box on the block's facade (40 in the
+    inner ring, 2026-12-08); they are left out now, and their outline no longer counts as a neighbour"""
+    owned = []
+    for k, lst in parts_of.items():
+        for p in lst:
+            R = np.asarray(p["ring"], float)[:, :2]
+            owned.append((k, R, R.min(0), R.max(0)))
+    out = {}
+    for f in buildings:
+        if f.get("type") == "G" or parts_of.get(f["osm"]):
+            continue
+        O = np.asarray(f["outer"][0], float)[:, :2]
+        lo, hi = O.min(0), O.max(0)
+        gx, gy = np.meshgrid(np.arange(lo[0] + step / 2, hi[0], step), np.arange(lo[1] + step / 2, hi[1], step))
+        gx, gy = gx.ravel() - lo[0], gy.ravel() - lo[1]
+        m = inside_np(gx, gy, O - lo)
+        gx, gy = gx[m], gy[m]
+        if not len(gx):
+            continue
+        best = None
+        for k, R, rlo, rhi in owned:
+            if k == f["osm"] or (rhi < lo).any() or (rlo > hi).any():
+                continue
+            c = float(inside_np(gx, gy, R - lo).mean())
+            if best is None or c > best[0]:
+                best = (c, k)
+        if best and best[0] >= share:
+            out[f["osm"]] = best[1]
+    return out
+
+
+def basement_fit(f, part, bsm, style=None):
     """the row's basement windows (style_plan) for one building, or None: 2-3 storeys only (counted as build_house
     does, from the main part); a raised ground floor only as high as lets the storeys keep RAISED_FH - lower than
     RAISED_MIN: a light well at the usual height instead"""
@@ -1196,7 +1599,7 @@ def basement_fit(f, part, bsm):
     try:
         levels = max(1, int(float(tags.get("building:levels"))))
     except (TypeError, ValueError):
-        levels = max(1, int(round((eaves - Z0 - (1.0 if pitched else 0.35)) / 2.8)))
+        levels = count_storeys(storey_model(f), eaves, Z0, pitched, style)
     if levels not in BASEMENT_LEVELS:
         return None
     try:
@@ -1779,6 +2182,7 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
     -> ({osm: {"object", "colours", "report"}}, area report)"""
     E0, N0, H0 = origin
     parts_of, rest = assign_parts(every, lod2s)
+    absorbed = absorbed_by(every, parts_of)                            # inside another house's LoD2 block
     cov = Cover()
     for f in every:
         for k, p in enumerate(parts_of.get(f["osm"], [])):
@@ -1806,11 +2210,22 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
             R = np.asarray(p["ring"], float)
             ring_bb.setdefault(f["osm"], []).append((R.min(0), R.max(0), p["ring"]))
     atlas = weather.Atlas() if weathering else None                   # dirt, streaks, faded colour, moss
+    streets_all = []                                                   # (shop fronts / balconies: facing a street?)
+    for s_ in (cen or {}).get("streets", []):
+        if s_.get("kind") in ("steps", "corridor", "elevator", "platform", "proposed", "construction", "raceway"):
+            continue
+        S = np.asarray(s_["line"], float)[:, :2]
+        if len(S) >= 2:
+            streets_all.append((S, (S.min(0), S.max(0))))
     res, tot = {}, {"buildings": 0, "parts": 0, "synth": 0, "failed_parts": 0, "failed": 0, "windows": 0,
                     "doors": 0, "roof_windows": 0, "balconies": 0, "hidden_walls": 0, "chimneys": 0,
                     "triangles": 0, "shops": 0}
     for f in items:
         osm = f["osm"]
+        if osm in absorbed:                                            # built with the house that has its LoD2
+            res[osm] = {"absorbed_by": absorbed[osm]}
+            tot["absorbed"] = tot.get("absorbed", 0) + 1
+            continue
         parts = parts_of.get(osm, [])
         if not parts:
             zg = f.get("z_ground") if f.get("z_ground") is not None else H0
@@ -1824,12 +2239,18 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
         lo, hi = O.min(0) - 1.0, O.max(0) + 1.0
         nb = [r for n, lst in ring_bb.items() if n != osm for rlo, rhi, r in lst
               if not ((rhi < lo).any() or (rlo > hi).any())]
-        nb += [by[n]["outer"][0] for n in f.get("nbrs", []) if n in by and by[n]["type"] != "G"]
+        nb += [by[n]["outer"][0] for n in f.get("nbrs", []) if n in by and by[n]["type"] != "G" and n not in absorbed]
         cols = cols_of[osm]
-        shop = has_shop(f)
+        use = f.get("use")
+        shop = (use.get("gf") in SHOP_GF) if use else has_shop(f)     # use profile: its ground floor
+        sl = []                                                        # streets near it, in its frame
+        for S, (slo, shi) in streets_all:
+            if not ((shi < lo - 30).any() or (slo > hi + 30).any()):
+                sl.append(S - np.array([bx, by_]))
         t = f["type"]
         chim = 0.0 if t in ("U", "B2") else (0.35 if t[0] == "A" else (0.3 if t[0] == "B" else 0.6))
-        bsm = basement_fit(f, parts[main_k], cols["basement"]) if cols.get("basement") and not shop else None
+        bsm = basement_fit(f, parts[main_k], cols["basement"], cols.get("style")) \
+            if cols.get("basement") and not shop and (not use or use.get("kind") in ("residential", "mixed")) else None
         B = g.Builder()
         if atlas is not None:
             wr = np.random.default_rng(g.stable(osm, seed, "weather") % (2 ** 32))
@@ -1845,17 +2266,19 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
                 return None if z is None else z + H0 - bh
             try:
                 _, rep = build_house(f, p, nb + others, borigin, cols, seed, B=B, main=(k == main_k), cover=cover,
-                                     shop=shop and k == main_k, chimney_p=chim, ring=p["ring"], basement=bsm)
+                                     shop=shop and (k == main_k or bool(use)), chimney_p=chim, ring=p["ring"],
+                                     basement=bsm, streets=sl if cen is not None else None)
             except Exception as ex:                                      # noqa: BLE001  (one odd part: skip it)
                 tot["failed_parts"] += 1
                 log(f"  house {osm} part {k}: {ex}")
                 continue
             rep_b["parts"] += 1
             for key, v in rep.items():
-                if key not in ("levels", "roof_levels", "storey_m", "shared_walls") and isinstance(v, int):
+                if key not in ("levels", "roof_levels", "storey_m", "ground_storey_m", "shared_walls") and isinstance(v, int):
                     rep_b[key] = rep_b.get(key, 0) + v
             if k == main_k:
-                rep_b.update(levels=rep["levels"], roof_levels=rep["roof_levels"])
+                rep_b.update(levels=rep["levels"], roof_levels=rep["roof_levels"], storey_m=rep["storey_m"],
+                             ground_storey_m=rep["ground_storey_m"], storey_model=rep["storey_model"])
         if not rep_b["parts"]:
             B.bm.free()
             tot["failed"] += 1
@@ -1889,11 +2312,12 @@ def build_area(items, every, lod2s, origin, into, seed=0, cache=None, cen=None, 
             if key not in ("parts", "levels", "roof_levels", "chimney", "shop") and isinstance(v, int):
                 tot[key] = tot.get(key, 0) + v
     tot["lod2_without_osm"] = len(rest)
-    if atlas is not None and res:
+    built = [r for r in res.values() if "object" in r]                # (not the absorbed ones)
+    if atlas is not None and built:
         png = HERE / "areas" / str(cen.get("area")) / "weathering.png" if cen is not None and cen.get("area") else None
         img = weather.image(atlas.paint(log), save=png)
-        weather.normalize([r["object"] for r in res.values()], atlas)
-        mats = {m.name: m for r in res.values() for m in r["object"].data.materials if m is not None}
+        weather.normalize([r["object"] for r in built], atlas)
+        mats = {m.name: m for r in built for m in r["object"].data.materials if m is not None}
         tot["weathered_materials"] = weather.hook(mats.values(), weather.node_group(img))
     return res, tot
 
@@ -1955,6 +2379,8 @@ def main():
     if osm not in res:
         sys.exit(f"{osm}: could not be built (see above)")
     r = res[osm]
+    if r.get("absorbed_by"):
+        sys.exit(f"{osm}: stands inside the LoD2 block of {r['absorbed_by']} - built with that house")
     ob = r["object"]
     zg = r["origin"][2]
     ob.location = (0.0, 0.0, 0.0)                                      # the model's 0,0,0 = cx, cy at the ground

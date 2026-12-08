@@ -841,6 +841,38 @@ def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLIN
                 B.face([at(wb, zlo), at(pb, zlo), at(pb, zhi), at(wb, zhi)], mat, want=ed.u)
 
 
+def fill(B, P, mat, want=Z):
+    """a polygon (ring of 3D points, no repeat) as triangles: constrained Delaunay in plan (mathutils), so a long
+    jagged outline cannot fold over itself - bmesh's n-gon fill folded 237 of 736 inner-city flat roofs (black
+    patches seen from above, 2026-12-08); z from the ring's points (a point the CDT adds: the nearest one's z)
+    -> number of triangles"""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    P = np.asarray(P, float)
+    n = len(P)
+    if n < 3:
+        return 0
+    if n <= 4:
+        return int(B.face(P, mat, want=want) is not None)
+    vo, _, fo, vorig, _, _ = delaunay_2d_cdt([Vector((float(x), float(y))) for x, y in P[:, :2]],
+                                             [(i, (i + 1) % n) for i in range(n)], [list(range(n))], 1, 1e-5)
+    zs = []
+    for k, v in enumerate(vo):
+        if vorig[k]:
+            zs.append(float(P[vorig[k][0], 2]))
+        else:
+            zs.append(float(P[int(np.argmin(np.hypot(P[:, 0] - v.x, P[:, 1] - v.y))), 2]))
+    cnt = 0
+    for F in fo:
+        if len(F) < 3:
+            continue
+        f = B.face([(vo[i].x, vo[i].y, zs[i]) for i in F], mat, want=want)
+        if f is not None:
+            f.normal_update()                                          # weather.assign finds the roof chart by it
+            cnt += 1
+    return cnt
+
+
 def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat):
     """parapet with a metal cap and the roof 12 cm lower inside it"""
     n = len(Q)
@@ -856,9 +888,10 @@ def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat):
                    cap_mat, want=ed.nout)
         B.face([at(I[i], zt[i]), at(I[j], zt[j]), at(I[j], zt[j] - PARAPET), at(I[i], zt[i] - PARAPET)],
                roof_mat, want=-ed.nout)
-    f = B.face([at(I[i], zt[i] - PARAPET) for i in range(n)], roof_mat, want=Z)
-    if f is not None and n > 4:
-        bmesh.ops.triangulate(B.bm, faces=[f], quad_method='BEAUTY', ngon_method='BEAUTY')
+    fill(B, [at(Q[i], zt[i] - PARAPET) for i in range(n)], roof_mat)  # the roof surface: on the wall ring (its
+    #                                                                     edge hides under the cap; the inner ring
+    #                                                                     crosses itself where an edge is shorter
+    #                                                                     than the cap)
 
 
 def build_slab_roof(B, roof, Q, shared, over_eaves, over_verge, thick, top_mat, fascia_mat, soffit_mat,

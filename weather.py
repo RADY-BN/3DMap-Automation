@@ -352,6 +352,8 @@ def assign(B, house):
     plinth, steps) by the nearest wall plane, roof faces by their plane; anything else the clean pixel.
     UVs are in atlas pixels here; normalize() turns them into 0..1 once the atlas size is known."""
     bm = B.bm
+    bm.normal_update()                  # faces made with faces.new have no normal yet: roofs were found only on houses
+    #                                     whose flat roof went through bmesh's triangulate (2026-12-08)
     lay = bm.loops.layers.uv.get("grime") or bm.loops.layers.uv.new("grime")
     walls, roofs = house.walls, house.roofs
     if walls:

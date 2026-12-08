@@ -322,6 +322,82 @@ def cellar_kind(W, H, style):
     return register(f"kwin_{W:.2f}x{H:.2f}_{style}", cellar_pattern(W, H, style))
 
 
+def shopglass_pattern(W, H, mullions, transom, door=False):
+    """W x H m shop front glazing (fixed panes): a slim frame, mullions, a transom bar at transom m (or 0), a door:
+    a mid rail, a kick plate and a bar handle"""
+    def make(rng):
+        V, U = g._grid(WN)
+        x, y = U * W, V * H
+        F = 0.06
+        frame = (x < F) | (x > W - F) | (y < F) | (y > H - F)
+        for k in range(1, mullions):
+            frame |= np.abs(x - W * k / mullions) < 0.035
+        if transom and transom < H - 0.3:
+            frame |= np.abs(y - transom) < 0.035
+        handle = np.zeros_like(frame)
+        if door:
+            frame |= (y < 0.16) | (np.abs(y - 1.0) < 0.03)
+            hx = W - 0.16 if rng.random() < 0.5 else 0.16
+            handle = (np.abs(x - hx) < 0.015) & (y > 0.75) & (y < 1.55)
+        glass = ~frame & ~handle
+        fine = g._noise(WN, rng, ((60, 1.0),))
+
+        def alb(c, glass=glass, handle=handle, fine=fine):
+            out = np.asarray(c)[None, None, :] * (1 + 0.01 * fine)[..., None]
+            out[glass] = (0.5, 0.55, 0.6)
+            out[handle] = (0.78, 0.78, 0.76)
+            return out
+        alb.glass = glass
+        return alb, 0.02 * frame + 0.0002 * fine, (W, H)
+    return make
+
+
+def shop_kind(W, H, mullions, transom, door=False):
+    return register(f"shopglass_{W:.2f}x{H:.2f}_{mullions}_{transom:.2f}{'d' if door else ''}",
+                    shopglass_pattern(W, H, mullions, transom, door))
+
+
+def sign_pattern(variant):
+    """a shop sign, 1 x 1 (UV across the sign): background in the sign colour, a row of block 'letters' in white /
+    near-black (no real names), sometimes a logo square and a thin border"""
+    def make(rng):
+        V, U = g._grid(WN)
+        letters = np.zeros_like(U, bool)
+        n = int(rng.integers(4, 11))
+        logo = rng.random() < 0.45
+        x = 0.22 if logo else float(rng.uniform(0.08, 0.2))
+        hgt = float(rng.uniform(0.38, 0.6))
+        y0 = 0.5 - hgt / 2
+        for k in range(n):
+            w = float(rng.uniform(0.035, 0.07))
+            if x + w > 0.95:
+                break
+            low = rng.random() < 0.35                                     # a lower-case letter
+            letters |= (U > x) & (U < x + w) & (V > y0) & (V < y0 + hgt * (0.7 if low else 1.0))
+            if rng.random() < 0.4:                                      # a counter (hole) in it
+                letters &= ~((U > x + w * 0.35) & (U < x + w * 0.65) & (V > y0 + hgt * 0.3) & (V < y0 + hgt * 0.55))
+            x += w + float(rng.uniform(0.012, 0.03))
+            if rng.random() < 0.12:
+                x += 0.05                                               # a space between words
+        lg = np.zeros_like(U, bool)
+        if logo:
+            lg = (U > 0.05) & (U < 0.17) & (V > 0.18) & (V < 0.82)
+        border = (rng.random() < 0.4) & ((U < 0.015) | (U > 0.985) | (V < 0.05) | (V > 0.95))
+
+        def alb(c, letters=letters, lg=lg, border=border):
+            c = np.asarray(c, float)
+            ink = np.array((0.95, 0.95, 0.93)) if float(c @ (0.2126, 0.7152, 0.0722)) < 0.55 else np.array((0.08, 0.08, 0.09))
+            out = np.broadcast_to(c, U.shape + (3,)).copy()
+            out[letters | border] = ink
+            out[lg] = ink * 0.9 + c * 0.1
+            return out
+        return alb, 0.0, (1.0, 1.0)
+    return make
+
+
+SIGN_VARIANTS = 10
+for _k in range(SIGN_VARIANTS):
+    register(f"sign_{_k}", sign_pattern(_k))
 register("klapp", klapp_pattern)
 register("pv", pv_pattern)
 register("grate", grate_pattern)
@@ -650,15 +726,15 @@ def entrance(B, ed, o, zg, sty, rng, mats):
     t0, t1, z0, z1, _ = o
     c = ed.P((t0 + t1) / 2, 0.0)
     wid = (t1 - t0) * ed.L + 0.8
-    ns = max(3, int(round((z0 - zg) / 0.17)))                         # 3 steps; 4-6 to a raised ground floor
-    rise = (z0 - zg) / ns
+    ns = max(3, int(round((z0 - zg) / 0.17))) if z0 - zg >= 0.2 else 0   # 3 steps; 4-6 to a raised ground floor;
+    rise = (z0 - zg) / ns if ns else 0.0                               # none at street level (shops, offices)
     step_m = mats["steps"]
     for k in range(ns):                                                # stacked; the top step is the landing
         depth = 1.0 + 0.3 * (ns - 1 - k)
         lo, hi = (zg - 0.1 if k == 0 else zg + rise * k), zg + rise * (k + 1)
         B.box(c + ed.nout * depth / 2 + Z * (lo + hi) / 2, ed.u * wid / 2, ed.nout * depth / 2, Z * (hi - lo) / 2,
               step_m, skip=((1, -1), (2, -1)))
-    if sty.get("handrail"):
+    if sty.get("handrail") and ns:
         stair_rail(B, ed, c, wid, ns, rise, zg, z0, sty["handrail"])
     kind = sty["canopy"]
     zc = z1 + 0.30
@@ -1000,3 +1076,247 @@ def dormer_heights(P, z_floor, win_h):
 
 WIN_SIZE = lambda kind: tuple(float(v) for v in kind.split("_")[1].split("x")[:1] +           # noqa: E731
                                                   [kind.split("_")[1].split("x")[1]])
+
+
+# ----------------------------------------------------------------------------- shop fronts (house.py: use profile)
+
+SHOP_CATS = ("shop", "food", "office", "vacant")                       # atlas rows
+SN = 6                                                                 # tiles per row
+
+
+def shop_tile(rng, cat):
+    """one view into a shop / cafe / office / empty shop (TI x TI x 3, row 0 at the bottom): lit, things on shelves
+    or tables, posters on the glass, the street reflected weaker than in a flat's window"""
+    y, x = np.mgrid[0:TI, 0:TI] / (TI - 1.0)
+    nz = lambda f: g._noise(TI, rng, ((f, 1.0),))[:TI, :TI]             # noqa: E731
+    warm = cat == "food" or rng.random() < 0.35
+    light = np.array([1.05, 0.97, 0.85]) if warm else np.array([0.97, 1.0, 1.04])
+    wall = float(rng.uniform(0.45, 0.8)) if cat != "vacant" else float(rng.uniform(0.25, 0.45))
+    out = (wall * (1 + 0.08 * nz(3)))[..., None] * light
+    out[y < 0.14] *= 0.55                                              # the floor
+    out[y > 0.9] *= 0.8                                                # the ceiling
+    for k in range(int(rng.integers(2, 5))):                           # ceiling lights
+        cx = (k + 0.5) / 4 + float(rng.uniform(-0.05, 0.05))
+        out[(np.abs(x - cx) < 0.06) & (y > 0.92) & (y < 0.95)] = (1.0, 0.98, 0.92)
+    if cat == "shop":
+        kind = _wpick([("shelves", 40), ("clothes", 35), ("display", 25)], rng)
+        if kind == "shelves":                                          # shelves with goods in many colours
+            for row in np.arange(0.2, 0.85, float(rng.uniform(0.11, 0.16))):
+                band = (y > row) & (y < row + 0.08)
+                hue = rng.random((1, 12))
+                cols = np.stack([0.4 + 0.5 * hue, 0.35 + 0.5 * np.roll(hue, 3), 0.3 + 0.5 * np.roll(hue, 7)], -1)[0]
+                k = np.clip((x * 12).astype(int), 0, 11)
+                out = np.where(band[..., None], cols[k] * (0.85 + 0.15 * nz(40))[..., None], out)
+                out[(y > row - 0.012) & (y < row)] *= 0.5
+        elif kind == "clothes":                                        # rails with clothes, a mannequin
+            for rr in range(int(rng.integers(1, 3))):
+                x0, x1 = sorted(rng.uniform(0.05, 0.95, 2))
+                yt = float(rng.uniform(0.55, 0.75))
+                cl = np.array(_wpick([((0.15, 0.15, 0.18), 3), ((0.75, 0.72, 0.68), 2), ((0.6, 0.15, 0.15), 1),
+                                      ((0.2, 0.3, 0.5), 2), ((0.85, 0.85, 0.82), 2)], rng))
+                stripes = 0.8 + 0.2 * np.cos(x * 2 * np.pi * float(rng.uniform(25, 45)))
+                m = (x > x0) & (x < x1) & (y < yt) & (y > yt - float(rng.uniform(0.25, 0.4)))
+                out = np.where(m[..., None], cl * stripes[..., None], out)
+            if rng.random() < 0.6:
+                cx = float(rng.uniform(0.2, 0.8))
+                m = ((x - cx) / 0.05) ** 2 + ((y - 0.45) / 0.3) ** 2 < 1
+                out = np.where(m[..., None], np.array([0.9, 0.88, 0.85]) * 0.9, out)
+        else:                                                          # a display table, a few big things
+            out[(y > 0.14) & (y < 0.3) & (x > 0.2) & (x < 0.8)] *= 0.6
+            for _ in range(int(rng.integers(2, 6))):
+                cx, w, h = float(rng.uniform(0.1, 0.9)), float(rng.uniform(0.05, 0.15)), float(rng.uniform(0.08, 0.3))
+                c = rng.uniform(0.2, 0.9, 3)
+                out[(np.abs(x - cx) < w) & (y > 0.3) & (y < 0.3 + h)] = c
+        if rng.random() < 0.45:                                        # a poster / sale sticker on the glass
+            cx, cy = float(rng.uniform(0.15, 0.85)), float(rng.uniform(0.35, 0.75))
+            c = np.array(_wpick([((0.85, 0.1, 0.1), 3), ((0.95, 0.8, 0.1), 2), ((0.95, 0.95, 0.95), 2)], rng))
+            out[(np.abs(x - cx) < 0.12) & (np.abs(y - cy) < 0.08)] = c
+    elif cat == "food":                                                # tables, chairs, pendant lamps, a counter
+        out[(y > 0.14) & (y < 0.4) & (x > float(rng.uniform(0.55, 0.75)))] *= 0.55
+        for _ in range(int(rng.integers(2, 5))):
+            cx = float(rng.uniform(0.1, 0.7))
+            out[(np.abs(x - cx) < 0.07) & (y > 0.26) & (y < 0.29)] = (0.25, 0.17, 0.12)
+            out[(np.abs(x - cx) < 0.01) & (y > 0.14) & (y < 0.26)] = (0.2, 0.2, 0.2)
+            for sx in (-0.09, 0.09):
+                out[(np.abs(x - cx - sx) < 0.025) & (y > 0.14) & (y < 0.3)] *= 0.45
+        for _ in range(int(rng.integers(2, 5))):
+            cx, cy = float(rng.uniform(0.1, 0.9)), float(rng.uniform(0.62, 0.8))
+            glow = np.exp(-((x - cx) ** 2 + ((y - cy) * 1.5) ** 2) / 0.004)
+            out = out + glow[..., None] * np.array([1.0, 0.75, 0.4]) * 0.8
+    elif cat == "office":                                              # desks, screens, slatted blinds
+        out[(y > 0.25) & (y < 0.29)] *= 0.5
+        for _ in range(int(rng.integers(2, 5))):
+            cx = float(rng.uniform(0.1, 0.9))
+            out[(np.abs(x - cx) < 0.045) & (y > 0.3) & (y < 0.38)] = (0.08, 0.09, 0.12)
+        hdown = float(rng.uniform(0.0, 0.7))
+        sl = ((y / 0.035) % 1.0) < 0.6
+        out = np.where(((y > 1 - hdown) & sl)[..., None], np.array([0.82, 0.82, 0.8]), out)
+    else:                                                              # empty: paper on the glass or a bare room
+        if rng.random() < 0.5:                                         # sheets of paper, a few gaps
+            paper = np.array([0.86, 0.84, 0.76]) * (0.94 + 0.06 * nz(6))[..., None]
+            cover = np.ones_like(x, bool)
+            for _ in range(int(rng.integers(0, 3))):
+                gx, gy = float(rng.uniform(0, 0.9)), float(rng.uniform(0.1, 0.9))
+                cover &= ~((x > gx) & (x < gx + float(rng.uniform(0.05, 0.2))) & (y > gy) & (y < gy + float(rng.uniform(0.05, 0.2))))
+            for k in range(1, 4):                                      # the sheets' edges
+                cover &= ~(np.abs(x - k / 4) < 0.004)
+            out = np.where(cover[..., None], paper, out)
+        if rng.random() < 0.6:                                         # a 'to let' board
+            cx = float(rng.uniform(0.25, 0.75))
+            out[(np.abs(x - cx) < 0.14) & (np.abs(y - 0.6) < 0.09)] = (0.9, 0.9, 0.88)
+            out[(np.abs(x - cx) < 0.12) & (np.abs(y - 0.63) < 0.025)] = (0.75, 0.1, 0.1)
+    sky = np.array([0.56, 0.63, 0.72]) * float(rng.uniform(0.75, 1.05))
+    refl = sky[None, None, :] * (0.6 + 0.4 * y)[..., None]
+    r = float(rng.uniform(0.12, 0.3)) * (0.5 + 0.7 * y)
+    out = out * (1 - r[..., None]) + refl * r[..., None]
+    for _ in range(int(rng.integers(0, 2))):
+        off, wdt = float(rng.uniform(-0.4, 1.2)), float(rng.uniform(0.05, 0.15))
+        out = out + 0.10 * np.exp(-((x * 0.7 - y * 0.6 - off) / wdt) ** 2)[..., None]
+    return np.clip(out, 0, 1)
+
+
+def shop_interior_material():
+    """the shared material of the views into shops (atlas: a row per SHOP_CATS, SN tiles each), a bit of emission:
+    a lit shop reads brighter than the street"""
+    name = "shop_interiors"
+    m = bpy.data.materials.get(name)
+    if m is not None:
+        return m
+    rng = np.random.default_rng(g.stable(name) % (2 ** 32))
+    atlas = np.ones((len(SHOP_CATS) * TI, SN * TI, 4), np.float32)
+    for j, cat in enumerate(SHOP_CATS):
+        for i in range(SN):
+            atlas[j * TI:(j + 1) * TI, i * TI:(i + 1) * TI, :3] = shop_tile(rng, cat)
+    m = bpy.data.materials.new(name)
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    nt = m.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = _rgba_image(name, atlas)
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.1
+    for key in ("Emission Color", "Emission"):
+        if key in bsdf.inputs:
+            nt.links.new(tex.outputs["Color"], bsdf.inputs[key])
+            break
+    if "Emission Strength" in bsdf.inputs:
+        bsdf.inputs["Emission Strength"].default_value = 0.25
+    m.diffuse_color = (0.5, 0.5, 0.5, 1.0)
+    return m
+
+
+def shop_glazed(B, ed, o, depth, zb, wall_mat, kind, frame_c, cat, key):
+    """a shop window / door: reveals, the cut-out frame at depth, a view into the shop (cat) behind it"""
+    fm = B.mat("bpy", frame_c, material_=window_frame(kind, frame_c))
+    g.build_opening(B, ed, o[:4], depth, zb, wall_mat, fm, None)
+    im = B.mat("bpy", (0, 0, 0), material_=shop_interior_material())
+    r = np.random.default_rng(g.stable(*key) % (2 ** 32))
+    j = SHOP_CATS.index(cat if cat in SHOP_CATS else "shop")
+    i = int(r.integers(SN))
+    eu, ev = 0.5 / (SN * TI), 0.5 / (len(SHOP_CATS) * TI)
+    u0, u1 = i / SN + eu, (i + 1) / SN - eu
+    v0, v1 = j / len(SHOP_CATS) + ev, (j + 1) / len(SHOP_CATS) - ev
+    if r.random() < 0.5:
+        u0, u1 = u1, u0
+    t0, t1, z0, z1 = o[:4]
+    d = -ed.nout * (depth + 0.015)
+    ns = max(1, int(math.ceil((t1 - t0) * ed.L / 1.7)))                # a tile per 1.7 m at most (no stretched view)
+    for k in range(ns):
+        a, b = t0 + (t1 - t0) * k / ns, t0 + (t1 - t0) * (k + 1) / ns
+        if k:
+            i = int(r.integers(SN))
+            u0, u1 = i / SN + eu, (i + 1) / SN - eu
+            if r.random() < 0.5:
+                u0, u1 = u1, u0
+        B.face([ed.P(a, z0) + d, ed.P(b, z0) + d, ed.P(b, z1) + d, ed.P(a, z1) + d], im, want=ed.nout,
+               uv=[(u0, v0), (u1, v0), (u1, v1), (u0, v1)])
+
+
+SIGN_C = [((0.08, 0.08, 0.09), 20), ((0.92, 0.92, 0.9), 14), ((0.62, 0.08, 0.1), 10), ((0.1, 0.22, 0.45), 9),
+          ((0.12, 0.35, 0.2), 7), ((0.85, 0.62, 0.1), 5), ((0.35, 0.22, 0.14), 6), ((0.45, 0.47, 0.5), 8),
+          ((0.8, 0.3, 0.12), 4), ((0.55, 0.1, 0.35), 3)]
+FRAME_SHOP = [((0.13, 0.14, 0.15), 40), (ALU, 25), ((0.92, 0.92, 0.9), 15), ((0.3, 0.2, 0.13), 10),
+              ((0.35, 0.36, 0.38), 10)]
+AWNING_SHOP = [((0.55, 0.1, 0.1), 3), ((0.12, 0.25, 0.18), 3), ((0.18, 0.2, 0.3), 2), ((0.82, 0.78, 0.68), 3),
+               ((0.3, 0.3, 0.32), 2), ((0.75, 0.45, 0.12), 1)]
+
+
+def shop_unit_style(rng, cat):
+    """one shop's look: frame colour, sign colour / variant, awning, blade sign"""
+    return {"frame": _wpick(FRAME_SHOP, rng), "sign": _wpick(SIGN_C, rng), "sign_k": int(rng.integers(SIGN_VARIANTS)),
+            "sign_h": float(rng.uniform(0.42, 0.62)), "awning": _wpick(AWNING_SHOP, rng),
+            "awning_style": "stripe" if rng.random() < 0.35 else "plain",
+            "awning_p": {"food": 0.75, "shop": 0.2, "office": 0.0, "vacant": 0.0}.get(cat, 0.1),
+            "blade_p": {"food": 0.35, "shop": 0.35, "office": 0.1, "vacant": 0.0}.get(cat, 0.2),
+            "riser": _wpick([(0.0, 3), (0.25, 3), (0.45, 2)], rng) if cat != "office" else 0.6,
+            "transom": rng.random() < 0.45, "cat": cat}
+
+
+def shop_dress(B, ed, ta, tb, z_glass, z_band, u, zg, mats, rng, rep, seating=0, out_max=2.4, z_awn=None, t_door=None):
+    """what hangs on the wall over one shop (ta..tb along the wall): the sign on the band above the glass (at most
+    8 m, over the door's side), a blade sign standing out, an awning over the ground floor glass (z_awn); cafe tables
+    in front (seating: how many at most)"""
+    L = (tb - ta) * ed.L
+    if L < 1.2:
+        return
+    cat = u["cat"]
+    if cat != "vacant" and z_band - z_glass >= 0.35:                   # the sign: a light box on the band
+        h = min(u["sign_h"], z_band - z_glass - 0.1)
+        zc = z_glass + 0.08 + h / 2
+        w = min(L - 0.3, max(1.2, L * float(rng.uniform(0.55, 0.95))), float(rng.uniform(4.0, 8.0)))
+        tc = (ta + tb) / 2 if t_door is None else min(max(t_door, ta + w / 2 / ed.L + 0.1 / ed.L), tb - w / 2 / ed.L - 0.1 / ed.L)
+        c = ed.P(tc, zc, 0.06)
+        sm = B.mat(f"sign_{u['sign_k']}", u["sign"], 0.4)
+        bm = B.mat("alu", (0.15, 0.15, 0.16), 0.5, 0.3, textured=False)
+        B.box(c, ed.u * (w / 2), ed.nout * 0.06, Z * (h / 2), bm, skip=((1, -1), (1, 1)))
+        p0, p1 = c - ed.u * w / 2 + ed.nout * 0.06, c + ed.u * w / 2 + ed.nout * 0.06
+        B.face([p0 - Z * h / 2, p1 - Z * h / 2, p1 + Z * h / 2, p0 + Z * h / 2], sm, want=ed.nout,
+               uv=[(0, 0), (1, 0), (1, 1), (0, 1)])
+        rep["signs"] = rep.get("signs", 0) + 1
+    if rng.random() < u["blade_p"]:                                    # a blade sign at the shop's edge
+        t = ta + 0.25 / ed.L if rng.random() < 0.5 else tb - 0.25 / ed.L
+        zc = z_band + 0.6
+        base = ed.P(t, zc)
+        sm = B.mat(f"sign_{(u['sign_k'] + 3) % SIGN_VARIANTS}", u["sign"], 0.4)
+        B.tube(base + Z * 0.33, base + ed.nout * 0.75 + Z * 0.33, g.rect_section(0.03, 0.03), mats["steel"])
+        c = base + ed.nout * 0.5
+        for sg in (1, -1):
+            q = [c - ed.nout * 0.25 + ed.u * 0.02 * sg - Z * 0.3, c + ed.nout * 0.25 + ed.u * 0.02 * sg - Z * 0.3,
+                 c + ed.nout * 0.25 + ed.u * 0.02 * sg + Z * 0.3, c - ed.nout * 0.25 + ed.u * 0.02 * sg + Z * 0.3]
+            B.face(q, sm, want=ed.u * sg, uv=[(0, 0), (1, 0), (1, 1), (0, 1)])
+        rep["blade_signs"] = rep.get("blade_signs", 0) + 1
+    if rng.random() < u["awning_p"] or (seating and cat == "food"):    # an awning over the glass
+        zt = (z_glass if z_awn is None else z_awn) + 0.05
+        out = min(out_max, float(rng.uniform(1.3, 2.3)))
+        drop = min(out * 0.35, max(0.0, zt - zg - 2.3))
+        ca, cb = ed.P(ta + 0.1 / ed.L, zt, 0.1), ed.P(tb - 0.1 / ed.L, zt, 0.1)
+        B.box((ca + cb) / 2, (cb - ca) / 2, ed.nout * 0.1, Z * 0.1, mats["alu"], skip=((1, -1),))
+        am = B.mat(f"awning_{u['awning_style']}", u["awning"], 0.8)
+        d = ed.nout * out - Z * drop
+        a0, a1 = ca + ed.nout * 0.1 - Z * 0.05, cb + ed.nout * 0.1 - Z * 0.05
+        B.face([a0, a1, a1 + d, a0 + d], am, want=Z + ed.nout * 0.1)
+        B.face([a0 + d, a1 + d, a1 + d - Z * 0.25, a0 + d - Z * 0.25], am, want=ed.nout)
+        for p in (a0, a1):
+            B.tube(p, p + d * 0.95, g.round_section(0.018, 5), mats["alu"])
+        rep["shop_awnings"] = rep.get("shop_awnings", 0) + 1
+    if seating and cat == "food":                                      # cafe tables on the pavement
+        n = max(1, min(int(seating), int(L / 1.9)))
+        tm = B.mat("alu", (0.2, 0.2, 0.21), 0.5, 0.4, textured=False)
+        cm = B.mat("alu", _wpick([((0.2, 0.2, 0.21), 3), ((0.75, 0.72, 0.66), 2), ((0.35, 0.22, 0.14), 2)], rng),
+                   0.6, 0.2, textured=False)
+        for k in range(n):
+            t = ta + (tb - ta) * (k + 0.5) / n
+            c = ed.P(t, 0.0, 1.25) + Z * zg
+            B.tube(c, c + Z * 0.72, g.round_section(0.025, 5), tm)
+            disc = [c + Z * 0.74 + (ed.u * math.cos(a) + ed.nout * math.sin(a)) * 0.33 for a in np.linspace(0, 2 * math.pi, 9)[:-1]]
+            B.face(disc, tm, want=Z)
+            for sg in (1, -1):                                         # two chairs
+                q = c + ed.u * 0.5 * sg
+                B.box(q + Z * 0.45, ed.u * 0.2, ed.nout * 0.2, Z * 0.025, cm, skip=())
+                B.box(q + ed.u * 0.19 * sg + Z * 0.68, ed.u * 0.02, ed.nout * 0.2, Z * 0.22, cm, skip=())
+                for dx in (-0.17, 0.17):
+                    for dy in (-0.17, 0.17):
+                        p = q + ed.u * dx + ed.nout * dy
+                        B.tube(p, p + Z * 0.43, g.round_section(0.012, 4), cm)
+        rep["cafe_tables"] = rep.get("cafe_tables", 0) + n

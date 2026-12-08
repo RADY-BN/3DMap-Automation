@@ -384,6 +384,9 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         rec = {"osm": f["osm"], "type": f["type"], "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
         r = res.get(f["osm"])
+        if r is not None and r.get("absorbed_by"):                     # inside another house's LoD2 block
+            placements.append(dict(rec, kind="absorbed", model=None, absorbed_by=r["absorbed_by"]))
+            continue
         if r is None:                                                  # every part failed: a plain block
             z = (f["z_ground"] if f.get("z_ground") is not None else H0) - H0
             ht = min(max(f.get("h_top") or 6.0, 3.0), 60.0)
@@ -399,7 +402,8 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
                                facade={k: c[k] for k in ("facade", "wall_kind", "roof_kind", "door", "canopy", "shutters", "terrace", "terrace_cover", "colour_source") if k in c},
                                lod2=r["lod2"], report=r["report"]))
     log(f"  procedural houses: {tot['buildings']} in {time.time() - t0:.0f} s ({tot['parts']} LoD2 parts, "
-        f"{tot['synth']} without LoD2 - roof from OSM, {tot['failed']} failed -> blocks, {tot['failed_parts']} parts "
+        f"{tot['synth']} without LoD2 - roof from OSM, {tot.get('absorbed', 0)} inside another house's LoD2 block (built "
+        f"there), {tot['failed']} failed -> blocks, {tot['failed_parts']} parts "
         f"left out); {tot['windows']} windows, {tot['doors']} front doors, {tot['roof_windows']} roof windows, "
         f"{tot['balconies']} balconies, {tot.get('terraces', 0)} terraces ({tot.get('awnings', 0)} awnings, "
         f"{tot.get('glassroof', 0)} glass roofs, {tot.get('pergola', 0)} pergolas, {tot.get('screens', 0)} privacy screens), "
