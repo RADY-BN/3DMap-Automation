@@ -18,6 +18,7 @@ How, per house (census outline = OSM, heights = NRW LoD2 via census.json):
            for the whole area brings the lightest walls (white render) to ~0.90
 The mesh pieces (finest level, ~55 m; Lieth: 203 pieces, ~72 MB) are kept in areas\<area>\_mesh_cache.
 Needs numpy, Pillow (pip install pillow) and nrw_mesh.py (next to this script, or ..\3DMap\nrw_mesh.py).
+At the end it also writes areas\<area>\mesh_top.npy (mesh_heights.py: the mesh's top on a 1 m grid, for the heights).
 Data: Geobasis NRW 3D-Mesh, Datenlizenz Deutschland - Zero - 2.0.
 """
 import argparse
@@ -274,6 +275,11 @@ def main():
     n_roof = sum(1 for r in res.values() if "roof" in r)
     n_wall = sum(1 for r in res.values() if "wall" in r)
     log(f"{len(res)} houses: roof colour {n_roof}, wall colour {n_wall}; gain {gain:.2f} -> {adir / 'mesh_colours.json'}")
+    try:                                                              # the mesh's heights too (mesh_heights.py: roof
+        import mesh_heights                                           # heights LoD2 did not measure, 2026-12-18)
+        mesh_heights.write(adir, log=log)
+    except Exception as ex:                                           # noqa: BLE001
+        log(f"mesh heights not written: {ex}  (later: python mesh_heights.py {a.area})")
 
 
 if __name__ == "__main__":

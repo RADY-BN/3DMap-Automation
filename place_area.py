@@ -18,6 +18,11 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
                     gutters, terraces, balconies, dormers, solar modules - no TRELLIS model, no library), the
                     unique buildings too; style by row and by the era of the street (Zensus); photo materials
                     from textures\cc0 (cc0.py). Saves e.g. areas\lieth\lieth_procedural.blend
+    --no-terrain    no terrain surface in the scene (the houses still use areas\<area>\dgm1.npy for their ground)
+    --terrain-step 3   grid of the terrain surface in metres (default 3)
+Heights LoD2 does not have (house.refine_parts): OSM building:part towers; roof heights LoD2 did not measure moved
+to the NRW mesh (areas\<area>\mesh_top.npy, mesh_heights.py); measured ones the mesh contradicts are listed in
+areas\<area>\lod2_check.json. area.json: "mesh_height" / "no_mesh_height" / "no_osm_parts": [osm ids].
     --keep-unique   with --procedural: a unique building with a TRELLIS model (buildings\<way_id>_<name>\, made by
                     mapgen_auto.py in any run) gets that model; the others are built procedurally too
     --no-weather    with --procedural: clean walls and roofs (no dirt, streaks, faded colour, moss - weather.py)
@@ -72,7 +77,7 @@ def log(*a):
 def args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None, "boxes": False,
-         "procedural": False, "keep_unique": False}
+         "procedural": False, "keep_unique": False, "terrain": True, "terrain_step": 3.0}
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -88,6 +93,10 @@ def args():
             a["procedural"] = True
         elif k == "--keep-unique":
             a["keep_unique"] = True
+        elif k == "--no-terrain":
+            a["terrain"] = False
+        elif k == "--terrain-step":
+            a["terrain_step"] = float(argv[i + 1]); i += 1
         elif k == "--palette-colours":
             global MESH_OFF
             MESH_OFF = True
@@ -370,17 +379,31 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
     E0, N0, H0 = origin
     t0 = time.time()
     keys = sorted({(int(f["cx"] // 1000), int(f["cy"] // 1000)) for f in cen["buildings"]})
-    lod2s = []
+    lod2s, lod2_src = [], {}
     for e, n in keys:
         try:
             lod2s += describe.lod2_compact(e, n, HERE / "areas" / "_lod2")
+            lod2_src.update(describe.lod2_sources(e, n, HERE / "areas" / "_lod2"))   # how each roof height was got
         except Exception as ex:                                          # noqa: BLE001  (no LoD2: OSM roofs)
             log(f"  LoD2 tile {e} {n}: {ex}")
+    mesh = None
+    try:
+        import mesh_heights
+        adir_ = HERE / "areas" / str(cen.get("area"))
+        if not (adir_ / "mesh_top.npy").exists() and (adir_ / "_mesh_cache" / "index.json").exists():
+            mesh_heights.write(adir_, log=log)
+        mesh = mesh_heights.load(adir_)
+    except Exception as ex:                                              # noqa: BLE001
+        log(f"  mesh heights: not read ({ex})")
+    n_un = sum(1 for v in lod2_src.values() if v and not set(v) & describe.LOD2_MEASURED)
+    log(f"  heights: LoD2 roof heights not measured: {n_un} of {len(lod2_src)} in the tiles; NRW mesh "
+        f"{'mesh_top.npy' if mesh is not None else 'none (python mesh_colours.py <area>, then mesh_heights.py)'}")
     mc = HERE / "areas" / str(cen.get("area")) / "mesh_colours.json"   # real colours measured on the NRW mesh
     measured = json.loads(mc.read_text(encoding="utf-8")) if mc.exists() and not MESH_OFF else None
     log(f"  colours: {'measured on the NRW mesh (' + mc.name + ')' if measured else 'palette by era (no mesh_colours.json)'}")
     res, tot = house.build_area(items, cen["buildings"], lod2s, origin, into, seed, cache=HERE / "areas" / "_zensus",
-                                cen=cen, log=log, measured=measured, weathering=WEATHER)
+                                cen=cen, log=log, measured=measured, weathering=WEATHER, terrain=TERRAIN,
+                                glass_cfg=GLASS_CFG, mesh=mesh, lod2_src=lod2_src, area_cfg=GLASS_CFG)
     for f in items:
         rec = {"osm": f["osm"], "type": f["type"], "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
@@ -412,6 +435,40 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         f"{tot['chimneys']} chimneys, {tot['shops']} with shop windows; "
         f"{tot['hidden_walls']} party walls left out (inside the neighbour); {tot['triangles']:,} triangles; "
         f"{tot['lod2_without_osm']} LoD2 parts nearby have no OSM building (not built)")
+    hf = tot.get("height_fixes", [])
+    log(f"  heights: {len(hf)} buildings got heights LoD2 does not have (OSM building:part / NRW mesh):")
+    for osm, note in hf[:40]:
+        log(f"    {osm:<18} {note}")
+    chk = tot.get("lod2_check", [])
+    cpath = HERE / "areas" / str(cen.get("area")) / "lod2_check.json"
+    cpath.write_text(json.dumps({"what": "LoD2 roof heights that were MEASURED (laser) but disagree with the NRW 3D mesh "
+                                         "by > 4 m on > 25 % of the roof - not changed (the building may have changed "
+                                         "since the scan, trees, a crane). area.json \"mesh_height\": [ids] takes the "
+                                         "mesh's height for them, \"no_mesh_height\": [ids] never",
+                                 "buildings": sorted(chk, key=lambda c: -max(c["share_higher"], c["share_lower"]))},
+                                indent=1, ensure_ascii=False), encoding="utf-8")
+    log(f"  heights: {len(chk)} measured LoD2 heights disagree with the mesh -> {cpath.name} (not changed)")
+    gls = tot.get("glass_list", [])
+    log(f"  glass: {len(gls)} buildings with glass curtain walls ({tot.get('glass_walls', 0)} walls) - check them on "
+        f"photos; area.json \"glass\" / \"not_glass\" corrects them (glass.py)")
+    for osm, why, nw in gls:
+        f = next((b for b in items if b["osm"] == osm), {})
+        t = f.get("tags", {})
+        nm = t.get("name") or " ".join(filter(None, (t.get("addr:street"), t.get("addr:housenumber"))))
+        log(f"    {osm:<18} {why:<34} {nw:>3} walls  {nm}")
+    bl = tot.get("big_list", [])
+    from collections import Counter
+    cnt = Counter(s_ for _, st_, _ in bl for s_ in st_.split("+"))
+    log(f"  big buildings: {len(bl)} with a big-building facade ({', '.join(f'{k} {v}' for k, v in cnt.most_common())}), "
+        f"{tot.get('facade_windows', 0):,} windows in the texture, {tot.get('fins', 0)} fins; roofs: "
+        f"{tot.get('roof_units', 0)} air-handling units, {tot.get('roof_housing', 0)} lift housings, "
+        f"{tot.get('pv_rows', 0)} solar rows, {tot.get('green_roof', 0)} green roofs (bigfacade.py; area.json "
+        f"\"facade\" / \"not_big\" sets them)")
+    for osm, st_, nw in bl[:60]:
+        f = next((b for b in items if b["osm"] == osm), {})
+        t = f.get("tags", {})
+        nm = t.get("name") or " ".join(filter(None, (t.get("addr:street"), t.get("addr:housenumber"))))
+        log(f"    {osm:<18} {(f.get('use') or {}).get('kind', ''):<17} {st_:<22} {nw:>3} walls  {nm}")
 
 
 def unique_model(f, uniques, bdir, suffix):
@@ -426,11 +483,53 @@ def unique_model(f, uniques, bdir, suffix):
     return None
 
 
+TERRAIN = None                                                         # terrain.Terrain of the area (dgm1.npy)
+GLASS_CFG = None                                                       # area.json: "glass" / "not_glass" (glass.py)
+
+
+def terrain_mesh(T, box, step, E0, N0, H0, into):
+    """the terrain (NRW DGM1) as a grid surface over the area box, in the scene frame - to see where a building
+    stands too high or too low; in its own collection "terrain" (leave it out when you export for Unreal: the
+    CARLA map has its own ground)"""
+    e0, n0, e1, n1 = box
+    xs = np.arange(e0, e1 + step * 0.5, step)
+    ys = np.arange(n0, n1 + step * 0.5, step)
+    X, Y = np.meshgrid(xs, ys)
+    Z = T.z(X.ravel(), Y.ravel()).reshape(X.shape)
+    nx, ny = len(xs), len(ys)
+    verts = np.column_stack([X.ravel() - E0, Y.ravel() - N0, Z.ravel() - H0]).astype(np.float32)
+    i = np.arange(nx * ny).reshape(ny, nx)
+    quads = np.column_stack([i[:-1, :-1].ravel(), i[:-1, 1:].ravel(), i[1:, 1:].ravel(), i[1:, :-1].ravel()])
+    me = bpy.data.meshes.new("terrain")
+    me.vertices.add(len(verts))
+    me.vertices.foreach_set("co", verts.ravel())
+    me.loops.add(quads.size)
+    me.loops.foreach_set("vertex_index", quads.ravel().astype(np.int32))
+    me.polygons.add(len(quads))
+    me.polygons.foreach_set("loop_start", (np.arange(len(quads)) * 4).astype(np.int32))
+    me.polygons.foreach_set("loop_total", np.full(len(quads), 4, np.int32))
+    me.update(calc_edges=True)
+    me.validate()
+    m = bpy.data.materials.get("terrain_ground") or bpy.data.materials.new("terrain_ground")
+    if hasattr(m, "use_nodes") and not m.node_tree:
+        m.use_nodes = True
+    bsdf = next((nd for nd in m.node_tree.nodes if nd.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = (0.20, 0.21, 0.19, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.9
+    m.diffuse_color = (0.20, 0.21, 0.19, 1.0)
+    me.materials.append(m)
+    ob = bpy.data.objects.new("terrain (DGM1, to check heights)", me)
+    ob["kind"] = "terrain"
+    into.objects.link(ob)
+    return len(quads)
+
+
 def fill_ground(cen, H0):
     """buildings without a LoD2 match have no measured ground height (census z_ground None); they used to stand at
     the area's median height H0 - metres too high or too low where the town slopes (inner ring: ground 105-133 m).
-    Now: inverse-distance mean of the ground of the LoD2 buildings around (the 6 nearest within 60 m), else the
-    census neighbours within 100 m, else H0. Sets f["z_ground"] (and f["z_ground_est"] = how) -> count"""
+    Now: the lowest terrain around its outline (dgm1.npy, terrain.py), else the inverse-distance mean of the ground of
+    the LoD2 buildings around (the 6 nearest within 60 m), else the census neighbours within 100 m, else H0. Sets f["z_ground"] (and f["z_ground_est"] = how) -> count"""
     import describe
     miss = [f for f in cen["buildings"] if f.get("z_ground") is None]
     if not miss:
@@ -449,6 +548,11 @@ def fill_ground(cen, H0):
                         if f.get("z_ground") is not None], float).reshape(-1, 3)
     for f in miss:
         z, how = None, "median"
+        if TERRAIN is not None and TERRAIN.covers(f["cx"], f["cy"]):  # the terrain: the lowest ground around it
+            zt = TERRAIN.around(f["outer"][0])
+            if np.isfinite(zt).all():
+                f["z_ground"], f["z_ground_est"] = round(float(zt.min()), 2), "terrain"
+                continue
         if len(P):
             d = np.hypot(P[:, 0] - f["cx"], P[:, 1] - f["cy"])
             k = np.argsort(d)[:6]
@@ -485,9 +589,21 @@ def main():
     sc["origin_height_dhhn2016"] = H0
     sc["mapgen_area"] = a["area"]
     log(f"area {a['area']}: scene 0,0,0 = UTM32 {E0:.2f} E {N0:.2f} N, height {H0:.2f} m (X east, Y north, Z up)")
+    global TERRAIN, GLASS_CFG
+    aj = adir / "area.json"
+    GLASS_CFG = read_json(aj) if aj.exists() else {}
+    try:
+        import terrain as terrain_mod
+        TERRAIN = terrain_mod.load(adir)
+    except Exception as ex:                                              # noqa: BLE001
+        log(f"  terrain: not read ({ex})")
+    if TERRAIN is not None:
+        log(f"  terrain: {adir / 'dgm1.npy'} ({TERRAIN.w} x {TERRAIN.h} m) - ground floors on slopes at street level")
+    else:
+        log(f"  terrain: none (python terrain.py {a['area']} downloads it) - every house stands on its LoD2 ground")
     n_est = fill_ground(cen, H0)                                       # (after H0: the scene origin stays the same)
     if n_est:
-        log(f"  ground height estimated for {n_est} buildings without LoD2 (from the LoD2 buildings around them)")
+        log(f"  ground height estimated for {n_est} buildings without LoD2 (terrain, else the LoD2 buildings around)")
     top = coll(f"area {a['area']}")
     c_lib = coll("library (models)", top, hide=True)
     c_bld = coll("buildings", top)
@@ -693,6 +809,11 @@ def main():
         build_garages(garage_items, placements, models, unique_colours, by, cen, (E0, N0, H0), c_blk, a["seed"])
     if a["outlines"]:
         outline_mesh("OSM outlines", outlines, E0, N0, coll("OSM outlines", top))
+    if TERRAIN is not None and a["terrain"]:
+        ring = np.asarray(cen["utm"], float)
+        lo_, hi_ = ring.min(0) - 20.0, ring.max(0) + 20.0
+        nq = terrain_mesh(TERRAIN, (lo_[0], lo_[1], hi_[0], hi_[1]), a["terrain_step"], E0, N0, H0, coll("terrain", top))
+        log(f"  terrain surface: {nq:,} quads ({a['terrain_step']:g} m grid; --no-terrain leaves it out)")
     lib_models = {m["name"]: {"model": m["model"], "type": t, "to_model_frame": [list(r) for r in m["M"]],
                               "facade_m": round(m["w"], 2), "depth_m": round(m["d"], 2), "height_m": round(m["h"], 2),
                               "real_height_m": round(m["h_src"], 2)}

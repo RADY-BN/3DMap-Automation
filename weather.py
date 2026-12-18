@@ -38,13 +38,13 @@ STREAK = 0.55                                                          # streaks
 P_HEAVY, HEAVY_YEARS = 0.10, (18, 40)    # neglected houses: the strong streaks of the first version, not done up
 CLEAN = (1.0, 1.0)                                                     # an always-clean pixel (atlas corner)
 WEATHER_KINDS = ("plaster", "plaster_rough", "plaster_smooth", "brick", "stone", "tiles", "tiles_pan", "slate", "siding",
-                 "concrete", "plinth", "gravel", "bitumen", "sill", "ridge", "cap", "steps")
+                 "concrete", "plinth", "gravel", "bitumen", "sill", "ridge", "cap", "steps", "bigfacade")
 # per kind: (dirt, fade, moss) strength in the material
 STRENGTH = {"tiles": (0.8, 0.8, 1.0), "tiles_pan": (0.8, 0.8, 1.0), "slate": (0.65, 0.5, 0.9), "gravel": (0.7, 0.4, 0.6),
             "bitumen": (0.5, 0.6, 0.4), "brick": (0.75, 0.55, 0.8), "plinth": (0.95, 0.4, 0.9), "concrete": (0.9, 0.5, 0.8),
             "sill": (0.6, 0.3, 0.2), "cap": (0.6, 0.3, 0.3), "ridge": (0.7, 0.6, 0.8), "steps": (0.85, 0.3, 0.6),
             "plaster": (0.9, 0.9, 0.8), "plaster_rough": (0.95, 0.9, 0.85), "plaster_smooth": (0.85, 0.9, 0.8),
-            "siding": (0.7, 0.9, 0.6), "stone": (0.8, 0.5, 1.0)}
+            "siding": (0.7, 0.9, 0.6), "stone": (0.8, 0.5, 1.0), "bigfacade": (0.7, 0.6, 0.25)}
 
 
 def profile(era, wall_kind, sill_kind, rng, heavy=False):

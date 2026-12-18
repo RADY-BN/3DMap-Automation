@@ -199,6 +199,31 @@ def lod2_compact(e, n, cache):
     return res
 
 
+# how LoD2 got a building's roof height (AdV product standard, DatenquelleDachhoehe): 1000 laser scan, 2000 from the
+# number of storeys, 3000 a standard value, 4000 / 5000 photogrammetry (manual / automatic), 6000 entered by hand,
+# 7000 topographic survey
+LOD2_MEASURED = {"1000", "4000", "5000", "7000"}
+
+
+def lod2_sources(e, n, cache):
+    """{LoD2 building id: [DatenquelleDachhoehe codes of it and its parts]} of one tile, from its CityGML (kept next to
+    it as LoD2_32_<e>_<n>_1_NW.src.json); {} when the GML is not there"""
+    js = Path(cache) / f"LoD2_32_{e}_{n}_1_NW.src.json"
+    got = read_json(js)
+    if got is not None:
+        return got
+    p = Path(cache) / f"LoD2_32_{e}_{n}_1_NW.gml"
+    if not p.is_file():
+        return {}
+    s = p.read_text(encoding="utf-8")
+    out = {}
+    for m in re.finditer(r'<bldg:Building gml:id="([^"]+)"', s):
+        j = s.find("</bldg:Building>", m.end())
+        out[m.group(1)] = sorted(set(re.findall(r'name="DatenquelleDachhoehe">\s*<gen:value>(\d+)<', s[m.end():j])))
+    write_json(js, out)
+    return out
+
+
 def roof_of(outer_utm, cache):
     """LoD2 building under the OSM outline -> roof facts, or None"""
     import nrw_building as nrw

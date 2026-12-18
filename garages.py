@@ -1002,15 +1002,17 @@ def build_opening(B, ed, o, depth, zb, wall_mat, panel_mat, sill_mat=None):
     B.face([p00 + d, p10 + d, p11 + d, p01 + d], panel_mat, want=ed.nout, uv=[(0, 0), (1, 0), (1, 1), (0, 1)])
 
 
-def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLINTH_OUT, holes=None):
+def build_plinth(B, Q, edges, shared, ground_open, zg, mat, h=PLINTH_H, out=PLINTH_OUT, holes=None, tops=None):
     """a darker base strip, out in front of the wall, broken where a door reaches the ground; holes: {wall:
-    [(t0, t1, z0, z1)]} - basement windows in it (their reveals through the strip are the hole's sides)"""
+    [(t0, t1, z0, z1)]} - basement windows in it (their reveals through the strip are the hole's sides); tops: {wall:
+    z} a lower top there (a slope: the wall over the lower ground has a storey of its own above the plinth)"""
     n = len(Q)
     O = offset_ring(Q, [0.0 if shared[i] else out for i in range(n)])
-    zlo, zhi = zg - 0.15, zg + h
+    zlo, zhi0 = zg - 0.15, zg + h
     for i, ed in enumerate(edges):
         if shared[i]:
             continue
+        zhi = min(zhi0, tops[i]) if tops and i in tops else zhi0
         spans, s = [], 0.0
         for t0, t1 in sorted(ground_open.get(i, [])):
             if t0 > s:
@@ -1078,8 +1080,10 @@ def fill(B, P, mat, want=Z):
     return cnt
 
 
-def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat):
-    """parapet with a metal cap and the roof 12 cm lower inside it"""
+def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat, parapet=None, inner_mat=None):
+    """parapet with a metal cap and the roof 12 cm (parapet) lower inside it; inner_mat: the parapet's inside
+    (default: the roof's)"""
+    PARAPET_ = PARAPET if parapet is None else parapet
     n = len(Q)
     O = offset_ring(Q, [0.0 if shared[i] else CAP_OUT for i in range(n)])
     I = offset_ring(Q, [-CAP_IN] * n)
@@ -1091,9 +1095,9 @@ def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat):
         if not shared[i]:
             B.face([at(O[i], zt[i]), at(O[j], zt[j]), at(O[j], zt[j] - CAP_SKIRT), at(O[i], zt[i] - CAP_SKIRT)],
                    cap_mat, want=ed.nout)
-        B.face([at(I[i], zt[i]), at(I[j], zt[j]), at(I[j], zt[j] - PARAPET), at(I[i], zt[i] - PARAPET)],
-               roof_mat, want=-ed.nout)
-    fill(B, [at(Q[i], zt[i] - PARAPET) for i in range(n)], roof_mat)  # the roof surface: on the wall ring (its
+        B.face([at(I[i], zt[i]), at(I[j], zt[j]), at(I[j], zt[j] - PARAPET_), at(I[i], zt[i] - PARAPET_)],
+               roof_mat if inner_mat is None else inner_mat, want=-ed.nout)
+    fill(B, [at(Q[i], zt[i] - PARAPET_) for i in range(n)], roof_mat)  # the roof surface: on the wall ring (its
     #                                                                     edge hides under the cap; the inner ring
     #                                                                     crosses itself where an edge is shorter
     #                                                                     than the cap)

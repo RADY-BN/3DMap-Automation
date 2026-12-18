@@ -569,6 +569,11 @@ def census(area, adir, refresh=False):
     except Exception as ex:                                           # noqa: BLE001  (the census works without)
         log(f"  use profile not made: {ex}  (later: python use_profile.py {area['name']})")
     write_json(adir / "census.json", out)
+    try:                                                              # the ground (NRW DGM1): ground floors on slopes
+        import terrain                                                # at street level (place_area.py / house.py)
+        terrain.ensure(adir, refresh=refresh, log=log)
+    except Exception as ex:                                           # noqa: BLE001  (no network: built as before)
+        log(f"  terrain not downloaded: {ex}  (later: python terrain.py {area['name']})")
     return out
 
 
