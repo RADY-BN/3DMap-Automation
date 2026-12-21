@@ -71,7 +71,7 @@ import bpy
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [p for p in (str(HERE / d) for d in ("", "procedural", "data", "trellis")) if p not in sys.path]   # (scripts in procedural\, data\, trellis\)
 import garages as g                                                    # noqa: E402
 import house_parts as hp                                               # noqa: E402
 import facade                                                          # noqa: E402

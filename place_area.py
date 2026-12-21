@@ -61,7 +61,7 @@ import numpy as np
 from mathutils import Matrix
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [p for p in (str(HERE / d) for d in ("", "procedural", "data", "trellis")) if p not in sys.path]   # (scripts in procedural\, data\, trellis\)
 LIMITS = {"facade_row": (0.5, 2.0), "facade": (0.65, 1.55), "depth": (0.65, 1.55), "height": (0.75, 1.35)}
 BLOCK_COLOUR = (0.62, 0.62, 0.60, 1.0)
 

@@ -8,7 +8,7 @@ mapgen_auto.py - OSM building -> finished 3D model, every program started and cl
                                                        "51.71866 8.75469"), several points work too
     python mapgen_area.py lieth --bbox ...             a whole area (lat/lon box) with a few reused models
     python mapgen_auto.py --list                       the buildings made so far and how far each one is
-    python nrw_building.py --find Rathaus              look up the id of a building by its name
+    python data\nrw_building.py --find Rathaus              look up the id of a building by its name
 
 Windows Python, in the Automation folder. The steps (all buildings go through one step, then the next step
 starts, so every program is loaded once):
@@ -94,7 +94,7 @@ Options
                             where it changed something, e.g. python mapgen_auto.py way/124554357 way/243530579 --refit
     --no-filler             a low garage / carport / gap in a row gets no plain block (filler.py) either
     --keep way/261754971    make these even if stands.py says they are no building of their own
-                            (python stands.py --all lists what it says for every building)
+                            (python data\stands.py --all lists what it says for every building)
     --keep-open             do not close ComfyUI / WSL afterwards
     --dry-run               only print what would be run
 Folders and programs are found by themselves (next to the Automation folder: TRELLIS.2, 3DMap,
@@ -117,7 +117,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [p for p in (str(HERE / d) for d in ("", "procedural", "data", "trellis")) if p not in sys.path]   # (scripts in procedural\, data\, trellis\)
 import stands                                                  # noqa: E402  (next to this script)
 BASE = HERE.parent
 STEPS = ["prepare", "qwen", "trellis", "join", "lowpoly"]
@@ -591,7 +591,7 @@ def make_filler(s, b, again=False):
         log(f"  {b.name}: no plain block ({ex})")
         return None
     t0 = time.time()
-    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "filler.py", "--",
+    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "filler.py", "--",
                 str(b.dir)], b.logs / "filler.log", drop=("Blender ", "Read ", "INFO", "Draco", "MeshOptimizer"))
     rep = read_json(b.work / "filler.json", {})
     if code or not rep.get("files") or not b.lowpoly.is_file():
@@ -633,7 +633,7 @@ def step_prepare(s, targets, a, redo):
         try:
             if not (b and b.guide.is_file() and (b.work / "building.json").is_file()) or "prepare" in redo:
                 s.need("nrw")
-                script = [str(HERE / "nrw_building.py")]
+                script = [str(HERE / "data" / "nrw_building.py")]
                 args = [key, "--root", str(s.root), "--nrw-script", str(s.nrw)] + \
                        (["--as", a.alias] if a.alias and len(targets) == 1 else []) + \
                        (["--overwrite"] if "prepare" in redo else []) + shlex.split(a.prepare_args or "")
@@ -682,7 +682,7 @@ def step_prepare(s, targets, a, redo):
                     b.mark("filler", False, note="a full model is made now")
             if b.view() is None or "prepare" in redo:
                 s.need("blender")
-                cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "render_views.py",
+                cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "render_views.py",
                        "--", b.guide, "--out", b.views, "--name", b.name,
                        "--bearings"] + [str(v) for v in info.get("views_deg", [45, 135, 225, 315])]
                 if info.get("views_neighbour_wall"):
@@ -795,7 +795,7 @@ def step_qwen(s, buildings, a, redo):
             if a.colours == "real":
                 try:
                     s.need("blender")
-                    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "recolor.py",
+                    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "recolor.py",
                                 "--", pic, b.clean_pic(), b.photo()], b.logs / "recolor.log", dry=s.dry,
                                drop=("Blender ", "Read ", "Fra:", "Saved:"))
                     if not s.dry and (code or not b.photo().is_file()):
@@ -907,7 +907,7 @@ def step_trellis(s, buildings, a, redo):
 def turn_snap(s, b, a):
     """snap_turn.py on a new model: turn it about up so its walls run like the OSM outline's. Returns its result
     (dict) or None. A failure here never stops the building: the model just keeps TRELLIS' own turn."""
-    if a.no_turn_snap or not (HERE / "snap_turn.py").is_file():
+    if a.no_turn_snap or not (HERE / "trellis" / "snap_turn.py").is_file():
         if not a.no_turn_snap:
             log(f"  {b.name}: snap_turn.py not found in {HERE} - turn not checked")
         return None
@@ -915,9 +915,9 @@ def turn_snap(s, b, a):
     rep.unlink(missing_ok=True)
     args = [b.name, "--buildings", str(s.root), "--model-only", "--report", str(rep)]
     if s.python_with_numpy():
-        cmd = [sys.executable, "-B", str(HERE / "snap_turn.py")] + args
+        cmd = [sys.executable, "-B", str(HERE / "trellis" / "snap_turn.py")] + args
     elif s.blender and Path(s.blender).exists():
-        cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "snap_turn.py", "--"] + args
+        cmd = [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "snap_turn.py", "--"] + args
     else:
         log(f"  {b.name}: no Python with numpy and no Blender - turn not checked")
         return None
@@ -935,7 +935,7 @@ def fit_place(s, b, a, wsl=None):
     Blender, compared with DINO in TRELLIS' WSL env, else with the picture scores alone) and fitted onto the OSM
     outline (size along / across, place, height from the NRW mesh inside its own outline). Returns its result
     (dict) or None. A failure here never stops the building: the model just stays as it is."""
-    if a.no_fit_place or not (HERE / "fit_place.py").is_file():
+    if a.no_fit_place or not (HERE / "trellis" / "fit_place.py").is_file():
         if not a.no_fit_place:
             log(f"  {b.name}: fit_place.py not found in {HERE} - turn / size not checked against the photo / outline")
         return None
@@ -944,11 +944,11 @@ def fit_place(s, b, a, wsl=None):
     logf = b.logs / "fit_place.log"
     base = [b.name, "--buildings", str(s.root)]
     blender = s.blender if s.blender and Path(s.blender).exists() else None
-    bl = lambda extra: [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "fit_place.py", "--"] + base + extra
+    bl = lambda extra: [blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "fit_place.py", "--"] + base + extra
     noise = ("Fra:", "INFO", "Read ", "Blender ", "Saved:", "Time:") + WSL_NOISE
     code = 1
     if blender and wsl is not None and not run(bl(["--render-only"]), logf, drop=noise):
-        py = " ".join(["python", "-B", shlex.quote(wsl_path(HERE / "fit_place.py")), shlex.quote(b.name),
+        py = " ".join(["python", "-B", shlex.quote(wsl_path(HERE / "trellis" / "fit_place.py")), shlex.quote(b.name),
                        "--buildings", shlex.quote(wsl_path(s.root)), "--report", shlex.quote(wsl_path(rep))])
         code = run(wsl.command(" && ".join(["export PYTHONUNBUFFERED=1", f"conda activate {shlex.quote(s.env)}", py])),
                    logf, drop=noise)
@@ -958,7 +958,7 @@ def fit_place(s, b, a, wsl=None):
         if blender:
             cmd = bl(["--report", str(rep)])
         elif s.python_with_numpy():
-            cmd = [sys.executable, "-B", str(HERE / "fit_place.py")] + base + ["--report", str(rep)]
+            cmd = [sys.executable, "-B", str(HERE / "trellis" / "fit_place.py")] + base + ["--report", str(rep)]
         else:
             log(f"  {b.name}: no Blender and no Python with numpy - turn / size not checked")
             return None
@@ -1003,9 +1003,9 @@ def step_refit(s, buildings, a):
 def join_cmd(s, args):
     """row_join.py in Blender (the texture is read for the closing wall's colour), else in a Python with numpy"""
     if s.blender and Path(s.blender).exists():
-        return [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "row_join.py", "--"] + args
+        return [s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "row_join.py", "--"] + args
     if s.python_with_numpy():
-        return [sys.executable, "-B", str(HERE / "row_join.py")] + args
+        return [sys.executable, "-B", str(HERE / "trellis" / "row_join.py")] + args
     raise StepError("row_join.py needs Blender or a Python with numpy")
 
 
@@ -1127,7 +1127,7 @@ def fix_lowpoly(s, b):
     """lowpoly_fix.py: the closing walls of the row cut get the house's own wall texture (not one grey / black
     texel), holes (see-through windows, gaps at the cut) are closed. A failure only leaves the low poly as it was."""
     log(f"  {b.name}: closing walls in the own wall texture, holes closed (lowpoly_fix.py)")
-    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "lowpoly_fix.py", "--",
+    code = run([s.blender, "-b", "--factory-startup", "--python-exit-code", "1", "-P", HERE / "trellis" / "lowpoly_fix.py", "--",
                 b.lowpoly], b.logs / "lowpoly_fix.log", dry=s.dry, drop=("Read ", "Blender ", "INFO", "| "))
     if code and not s.dry:
         log(f"  {b.name}: lowpoly_fix.py failed (exit code {code}) - see {b.logs / 'lowpoly_fix.log'}; low poly kept")
@@ -1168,10 +1168,10 @@ def check(s):
         log(f"  [{'ok' if good else '--' if good is None else 'MISSING'}] {what}: {detail}")
     log(f"Automation folder: {HERE}\nbuildings go to:   {s.root}\n")
     line(s.nrw.is_file(), "nrw_mesh.py", s.nrw)
-    line((HERE / "nrw_building.py").is_file() and (HERE / "render_views.py").is_file(), "nrw_building.py, render_views.py", HERE)
-    line(True if (HERE / "snap_turn.py").is_file() else None, "snap_turn.py (turn to the OSM walls)",
-         HERE / "snap_turn.py" if (HERE / "snap_turn.py").is_file() else "not there - models keep TRELLIS' turn")
-    line((HERE / "row_join.py").is_file() and (HERE / "rowgeom.py").is_file(), "row_join.py, rowgeom.py (row houses)", HERE)
+    line((HERE / "data" / "nrw_building.py").is_file() and (HERE / "trellis" / "render_views.py").is_file(), "nrw_building.py, render_views.py", HERE)
+    line(True if (HERE / "trellis" / "snap_turn.py").is_file() else None, "snap_turn.py (turn to the OSM walls)",
+         HERE / "trellis" / "snap_turn.py" if (HERE / "trellis" / "snap_turn.py").is_file() else "not there - models keep TRELLIS' turn")
+    line((HERE / "trellis" / "row_join.py").is_file() and (HERE / "trellis" / "rowgeom.py").is_file(), "row_join.py, rowgeom.py (row houses)", HERE)
     npok = s.python_with_numpy()
     line(True if npok else None, "numpy in this Python", "yes" if npok else "no - nrw_building.py will run in Blender's Python instead")
     bl = s.blender and Path(s.blender).exists()

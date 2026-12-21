@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+sys.path[:0] = [p for p in (str(HERE / d) for d in ("", "procedural", "data", "trellis")) if p not in sys.path]   # (scripts in procedural\, data\, trellis\)
 
 
 def log(*a):
@@ -279,7 +280,7 @@ def main():
         import mesh_heights                                           # heights LoD2 did not measure, 2026-12-18)
         mesh_heights.write(adir, log=log)
     except Exception as ex:                                           # noqa: BLE001
-        log(f"mesh heights not written: {ex}  (later: python mesh_heights.py {a.area})")
+        log(f"mesh heights not written: {ex}  (later: python data\\mesh_heights.py {a.area})")
 
 
 if __name__ == "__main__":
