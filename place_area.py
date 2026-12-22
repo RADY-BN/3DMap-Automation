@@ -20,17 +20,36 @@ Run from the Automation folder after  python mapgen_area.py <area> --steps gener
                     from textures\cc0 (cc0.py). Saves e.g. areas\lieth\lieth_procedural.blend
     --no-terrain    no terrain surface in the scene (the houses still use areas\<area>\dgm1.npy for their ground)
     --terrain-step 3   grid of the terrain surface in metres (default 3)
+    --no-debug-layers  leave out the two layers to compare with (2026-12-21, procedural/debug_layers.py):
+                    "2 LoD2 only" (LoD2 as it is, coloured by how LoD2 got the roof height: orange = by hand) and
+                    "3 OSM only" (every building / building:part from its OSM tags alone: green = height, teal =
+                    storeys only, red = nothing). Same place as "1 final"; hidden - switch them with the eye icons
+    --no-mesh-guide leave out the shapes read from the NRW 3D mesh (2026-12-22, data/guide_parts.py +
+                    areas\<area>\mesh_guide.json, mesh_dsm.npz: python data\mesh_guide.py <area>): set-back top
+                    storeys, higher / lower parts, wrong heights, flat roofs LoD2 draws pitched, dormers in their
+                    real places. On by default when the two files exist. Every building it changes:
+                    custom property "mesh_guide", a line in the log. The order: NRW 3D mesh, then OSM, then LoD2
+    --no-nrw-mesh   leave out the layer "4 NRW 3D mesh" (procedural/nrw_layer.py: the mesh itself, geometry only, made
+                    once into areas\<area>\nrw_mesh.blend and linked; hidden: eye icon). --nrw-mesh-refresh: again
 Heights LoD2 does not have (house.refine_parts): OSM building:part towers; roof heights LoD2 did not measure moved
 to the NRW mesh (areas\<area>\mesh_top.npy, mesh_heights.py); measured ones the mesh contradicts are listed in
 areas\<area>\lod2_check.json. area.json: "mesh_height" / "no_mesh_height" / "no_osm_parts": [osm ids].
     --keep-unique   with --procedural: a unique building with a TRELLIS model (buildings\<way_id>_<name>\, made by
                     mapgen_auto.py in any run) gets that model; the others are built procedurally too
     --no-weather    with --procedural: clean walls and roofs (no dirt, streaks, faded colour, moss - weather.py)
+    --steps N       with --procedural: steps up to a front door at most (default 1; 0 = the door at the ground, 2 =
+                    two; 16 cm each, no handrails, no raised ground floors). 3 = as before 2026-12-21 (45 cm, 3 steps,
+                    4-6 to a raised ground floor, handrails). Doors on slopes get as many as it takes (logged)
+    --massing       with --procedural: invented massing for realism (massing.py: wall bays standing out 0.25-0.3 m
+                    or back 0.35-0.9 m, rounded corners, a set-back top storey with a roof terrace). Default (off,
+                    2026-12-21): the walls follow the outline as OSM / LoD2 draw it; data-based shapes stay (ALKIS
+                    overhangs / arcades, passages)
     --palette-colours  with --procedural: colours from the era palette even when areas\<area>\mesh_colours.json
                     (python mesh_colours.py <area>: real wall / roof colours measured on the NRW mesh) exists
 
 Scene: X east, Y north, Z up, metres; 0,0,0 = middle of the area's box at the area's median ground height (both
-stored as scene properties origin_utm32 / origin_height_dhhn2016). Collections: library (the models, hidden),
+stored as scene properties origin_utm32 / origin_height_dhhn2016). Collections: "1 final" (what this script builds:
+buildings, unique, blocks), "2 LoD2 only" and "3 OSM only" (see --no-debug-layers), library (the models, hidden),
 buildings (one Empty per building = place / turn / scale, the shared model under it), unique, blocks (garages,
 carports and sheds in their real LoD2 shape with garage doors - garages.py; boxes for buildings whose type has no
 model yet), OSM outlines. All copies of a model share ONE mesh (linked), so the file
@@ -68,6 +87,9 @@ BLOCK_COLOUR = (0.62, 0.62, 0.60, 1.0)
 
 MESH_OFF = False                # --palette-colours: ignore areas\<area>\mesh_colours.json
 WEATHER = True                  # --no-weather: no weathering atlas (weather.py)
+STEPS = None                    # --steps N: front door steps at most (None: house.py's default, 1)
+MESH_GUIDE = True               # --no-mesh-guide: without the shapes read from the NRW 3D mesh (guide_parts.py)
+MASSING = False                 # --massing: house.py's invented massing (bays, rounded corners, set-back top storey)
 
 
 def log(*a):
@@ -77,7 +99,8 @@ def log(*a):
 def args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     a = {"area": None, "save": None, "full": False, "outlines": True, "seed": 0, "buildings": None, "boxes": False,
-         "procedural": False, "keep_unique": False, "terrain": True, "terrain_step": 3.0}
+         "procedural": False, "keep_unique": False, "terrain": True, "terrain_step": 3.0, "debug_layers": True,
+         "nrw_mesh": True, "nrw_refresh": False}
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -95,6 +118,12 @@ def args():
             a["keep_unique"] = True
         elif k == "--no-terrain":
             a["terrain"] = False
+        elif k == "--no-debug-layers":
+            a["debug_layers"] = False
+        elif k == "--no-nrw-mesh":
+            a["nrw_mesh"] = False
+        elif k == "--nrw-mesh-refresh":
+            a["nrw_refresh"] = True
         elif k == "--terrain-step":
             a["terrain_step"] = float(argv[i + 1]); i += 1
         elif k == "--palette-colours":
@@ -103,6 +132,15 @@ def args():
         elif k == "--no-weather":
             global WEATHER
             WEATHER = False
+        elif k == "--no-mesh-guide":
+            global MESH_GUIDE
+            MESH_GUIDE = False
+        elif k == "--massing":
+            global MASSING
+            MASSING = True
+        elif k == "--steps":
+            global STEPS
+            STEPS = int(argv[i + 1]); i += 1
         elif k == "--seed":
             a["seed"] = int(argv[i + 1]); i += 1
         elif k == "--buildings":
@@ -376,6 +414,10 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
     import time
     import describe
     import house
+    house.MASSING = MASSING                                            # (--massing; off: walls on the outline)
+    if STEPS is not None:
+        house.set_steps(STEPS)                                         # (--steps N)
+    log(f"  massing: {'on (bays, rounded corners, set-back top storeys)' if MASSING else 'off - walls on the outline (--massing turns it on)'}")
     E0, N0, H0 = origin
     t0 = time.time()
     keys = sorted({(int(f["cx"] // 1000), int(f["cy"] // 1000)) for f in cen["buildings"]})
@@ -401,9 +443,28 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
     mc = HERE / "areas" / str(cen.get("area")) / "mesh_colours.json"   # real colours measured on the NRW mesh
     measured = json.loads(mc.read_text(encoding="utf-8")) if mc.exists() and not MESH_OFF else None
     log(f"  colours: {'measured on the NRW mesh (' + mc.name + ')' if measured else 'palette by era (no mesh_colours.json)'}")
+    wj_, rz_ = (HERE / "areas" / str(cen.get("area")) / n_ for n_ in ("mesh_walls.json", "mesh_roofs.npz"))   # (2026-12-22)
+    walls = json.loads(wj_.read_text(encoding="utf-8")) if wj_.exists() and not MESH_OFF else None
+    roofs3d = house.mesh_walls.Roofs(rz_) if rz_.exists() and not MESH_OFF else None
+    fz_ = HERE / "areas" / str(cen.get("area")) / "mesh_facades.npz"  # how the big buildings' walls are made (mesh_facades.py)
+    fac3d = house.mesh_facades.Facades(fz_) if fz_.exists() and not MESH_OFF else None
+    log(f"  facades of big buildings on the 3D mesh: {fz_.name + f' ({len(fac3d.k)} buildings)' if fac3d is not None else 'none (python data/mesh_facades.py <area>)'}")
+    log(f"  walls on the 3D mesh: {wj_.name + ' (' + str(len(walls['houses'])) + ' houses, every wall)' if walls else 'none - the run_<area>.bat makes it (data/mesh_walls.py)'}"
+        f"{'; roof colours by part: ' + rz_.name if roofs3d is not None else ''}")
+    pj_ = HERE / "areas" / str(cen.get("area")) / "dop_roofs.json"   # (2026-12-21) roofs on the aerial photo
+    photo = json.loads(pj_.read_text(encoding="utf-8")) if pj_.exists() and not MESH_OFF else None
+    log(f"  roofs on the aerial photo: {pj_.name + ' (' + str(sum(1 for r in photo['roofs'].values() if r.get('clear'))) + ' clear)' if photo else 'none - the run_<area>.bat makes it (data/dop_roofs.py); the NRW mesh measures the roofs'}")
+    guide = None
+    if MESH_GUIDE:
+        try:
+            import guide_parts
+            guide = guide_parts.load(HERE / "areas" / str(cen.get("area")), cen)
+        except Exception as ex:                                          # noqa: BLE001  (built from LoD2 / OSM alone)
+            log(f"  mesh guide: not read ({ex})")
+    log(f"  mesh guide: {'mesh_guide.json + mesh_dsm.npz (shapes read from the NRW 3D mesh: it comes first, then OSM, then LoD2)' if guide is not None else ('off (--no-mesh-guide)' if not MESH_GUIDE else 'none (python data/mesh_guide.py ' + str(cen.get('area')) + ')')}")
     res, tot = house.build_area(items, cen["buildings"], lod2s, origin, into, seed, cache=HERE / "areas" / "_zensus",
-                                cen=cen, log=log, measured=measured, weathering=WEATHER, terrain=TERRAIN,
-                                glass_cfg=GLASS_CFG, mesh=mesh, lod2_src=lod2_src, area_cfg=GLASS_CFG)
+                                cen=cen, log=log, measured=measured, photo=photo, walls=walls, roofs=roofs3d, facades=fac3d, weathering=WEATHER, terrain=TERRAIN,
+                                glass_cfg=GLASS_CFG, mesh=mesh, lod2_src=lod2_src, area_cfg=GLASS_CFG, guide=guide)
     for f in items:
         rec = {"osm": f["osm"], "type": f["type"], "group": f["group"],
                "street": " ".join(filter(None, (f["tags"].get("addr:street"), f["tags"].get("addr:housenumber"))))}
@@ -435,10 +496,41 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         f"{tot['chimneys']} chimneys, {tot['shops']} with shop windows; "
         f"{tot['hidden_walls']} party walls left out (inside the neighbour); {tot['triangles']:,} triangles; "
         f"{tot['lod2_without_osm']} LoD2 parts nearby have no OSM building (not built)")
+    cs_w, cs_r = {}, {}                                                # (2026-12-21) where the colours came from
+    for pl_ in placements:
+        cs_ = ((pl_.get("facade") or {}).get("colour_source") or "") if pl_.get("kind") == "procedural" else ""
+        if cs_.startswith("wall: "):
+            w_, r_ = (cs_.split(";") + [""])[:2]
+            cs_w[w_[6:].strip()] = cs_w.get(w_[6:].strip(), 0) + 1
+            cs_r[r_.replace("roof:", "").strip()] = cs_r.get(r_.replace("roof:", "").strip(), 0) + 1
+    log("  colours (walls: what covers most of the facade on the NRW 3D mesh, then OSM; roofs: aerial photo / 3D mesh, then OSM): walls " +
+        ", ".join(f"{k} {v}" for k, v in sorted(cs_w.items(), key=lambda kv: -kv[1])) + "; roofs " +
+        ", ".join(f"{k} {v}" for k, v in sorted(cs_r.items(), key=lambda kv: -kv[1])))
+    sc_ = house.hp.STEP_COUNT                                          # (2026-12-21) entrance steps
+    log(f"  entrance steps (at most {house.STEPS}, ground floor {house.Z0:.2f} m up"
+        f"{'' if house.STEPS < 3 else ', handrails'}): " +
+        ", ".join(f"{k} steps: {v}" for k, v in sorted((k, v) for k, v in sc_.items() if k != "slope")) +
+        (f"; {sc_['slope']} doors on a slope got more" if sc_.get("slope") else ""))
     hf = tot.get("height_fixes", [])
     log(f"  heights: {len(hf)} buildings got heights LoD2 does not have (OSM building:part / NRW mesh):")
     for osm, note in hf[:40]:
         log(f"    {osm:<18} {note}")
+    if guide is not None:
+        gl, ch = tot.get("guide_list", []), guide.changes
+        b_ = [ch[o]["off_before_m"] for o, _ in gl if o in ch]
+        a_ = [ch[o]["off_after_m"] for o, _ in gl if o in ch]
+        log(f"  mesh guide: {len(gl)} buildings shaped by the NRW 3D mesh" +
+            (f" - their roofs were {sum(b_) / len(b_):.2f} m off the mesh on average, now {sum(a_) / len(a_):.2f} m" if b_ else "") +
+            " (the others already fit it, or the mesh is not clear there):")
+        for osm, note in gl:
+            f = next((b for b in items if b["osm"] == osm), {})
+            t = f.get("tags", {})
+            nm = t.get("name") or " ".join(filter(None, (t.get("addr:street"), t.get("addr:housenumber"))))
+            log(f"    changed {osm:<18} {ch[osm]['off_before_m']:.2f} -> {ch[osm]['off_after_m']:.2f} m  {nm + ': ' if nm else ''}{note[12:]}")
+        nb_ = sum(1 for r in res.values() if "report" in r and r["report"].get("dormers_real"))
+        log(f"  dormers: {tot.get('dormers_real', 0)} built where the NRW 3D model shows them, on {nb_} buildings "
+            f"({guide.dstat['dormers']} found; {tot.get('dormers_no_room', 0)} did not fit their roof); {guide.dstat['roofs'] - guide.dstat['with']} roofs "
+            f"it shows without any stay plain; where the model is not clear: at random, as before")
     chk = tot.get("lod2_check", [])
     cpath = HERE / "areas" / str(cen.get("area")) / "lod2_check.json"
     cpath.write_text(json.dumps({"what": "LoD2 roof heights that were MEASURED (laser) but disagree with the NRW 3D mesh "
@@ -469,6 +561,31 @@ def build_procedural(items, placements, blocks, house_colours, cen, origin, into
         t = f.get("tags", {})
         nm = t.get("name") or " ".join(filter(None, (t.get("addr:street"), t.get("addr:housenumber"))))
         log(f"    {osm:<18} {(f.get('use') or {}).get('kind', ''):<17} {st_:<22} {nw:>3} walls  {nm}")
+
+
+def debug_layers_find(lc, coll_):
+    """the view layer's entry of a collection"""
+    if lc.collection == coll_:
+        yield lc
+    for ch in lc.children:
+        yield from debug_layers_find(ch, coll_)
+
+
+def build_debug_layers(cen, adir, origin, c_l2, c_osm):
+    """the layers "2 LoD2 only" and "3 OSM only" (procedural/debug_layers.py): where a wrong building comes from"""
+    try:
+        import debug_layers
+        import describe
+        lod2s, lod2_src = [], {}
+        for e, n in sorted({(int(f["cx"] // 1000), int(f["cy"] // 1000)) for f in cen["buildings"]}):
+            try:
+                lod2s += describe.lod2_compact(e, n, HERE / "areas" / "_lod2")
+                lod2_src.update(describe.lod2_sources(e, n, HERE / "areas" / "_lod2"))
+            except Exception as ex:                                      # noqa: BLE001
+                log(f"  debug layers: LoD2 tile {e} {n}: {ex}")
+        debug_layers.build(cen, adir, lod2s, lod2_src, origin, c_l2, c_osm, terrain=TERRAIN, log=log)
+    except Exception as ex:                                              # noqa: BLE001  (the scene is still made)
+        log(f"  debug layers: not made ({ex})")
 
 
 def unique_model(f, uniques, bdir, suffix):
@@ -605,10 +722,13 @@ def main():
     if n_est:
         log(f"  ground height estimated for {n_est} buildings without LoD2 (terrain, else the LoD2 buildings around)")
     top = coll(f"area {a['area']}")
+    c_fin = coll("1 final", top)                                       # what this script builds
+    c_l2 = coll("2 LoD2 only", top) if a["debug_layers"] else None     # to compare with (debug_layers.py)
+    c_osm = coll("3 OSM only", top) if a["debug_layers"] else None
     c_lib = coll("library (models)", top, hide=True)
-    c_bld = coll("buildings", top)
-    c_uni = coll("unique", top)
-    c_blk = coll("blocks", top)
+    c_bld = coll("buildings", c_fin)
+    c_uni = coll("unique", c_fin)
+    c_blk = coll("blocks", c_fin)
 
     # ---- library models: import once, measure, snap their front
     suffix = ".glb" if a["full"] else "_lowpoly.glb"
@@ -807,6 +927,21 @@ def main():
         block_mesh("blocks (no model yet)", blocks, E0, N0, H0, c_blk)
     if garage_items:
         build_garages(garage_items, placements, models, unique_colours, by, cen, (E0, N0, H0), c_blk, a["seed"])
+    if a["debug_layers"]:
+        build_debug_layers(cen, adir, (E0, N0, H0), c_l2, c_osm)
+    if a["nrw_mesh"]:
+        U_ = np.asarray(cen["utm"], float)
+        try:
+            import debug_layers
+            import nrw_layer
+            c_nrw = nrw_layer.add(adir, (*(U_.min(0) - 20.0), *(U_.max(0) + 20.0)), (E0, N0, H0), top, save=a["save"],
+                                  refresh=a["nrw_refresh"], log=log)
+            if c_nrw is not None:
+                lc = next((l for l in debug_layers_find(bpy.context.view_layer.layer_collection, c_nrw)), None)
+                if lc is not None:
+                    lc.hide_viewport = True
+        except Exception as ex:                                          # noqa: BLE001  (the scene is still made)
+            log(f"  layer NRW 3D mesh: not made ({ex})")
     if a["outlines"]:
         outline_mesh("OSM outlines", outlines, E0, N0, coll("OSM outlines", top))
     if TERRAIN is not None and a["terrain"]:

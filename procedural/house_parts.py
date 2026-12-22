@@ -24,6 +24,10 @@ import numpy as np
 import garages as g
 
 Z = g.Z
+STEPS_MAX = None    # (2026-12-21, set by house.set_steps) steps up to a front door at most: 0, 1, 2 (16 cm each, no
+#                     handrail, a 60 cm step); None = as before (3 steps, 4-6 to a raised ground floor, handrails).
+#                     A door on a slope whose steps would be over 22 cm gets as many as it takes (STEP_COUNT "slope").
+STEP_COUNT = {}     # entrances by their number of steps (house.py / place_area report it)
 WN = 256                                        # window / door / shutter texture size (px)
 GLASS_C = (0.55, 0.62, 0.66)
 STEEL = (0.20, 0.21, 0.23)
@@ -98,6 +102,9 @@ def window_pattern(W, H, n_cas, transom=False, bars=0, slim=False):
 def door_pattern(style, W, H):
     """front door: modern (glass strip, steel bar), wood (raised panels, three small windows), glass (aluminium
     frame, frosted glass, kick plate); the side light / top light opening: the door plus a frosted glass panel"""
+    if style in ("slide", "double", "flats", "portal", "gate"):        # (2026-12-22) big buildings' entrances
+        return big_door_pattern(style, W, H)
+
     def make(rng):
         V, U = g._grid(WN)
         x, y = U * W, V * H
@@ -158,6 +165,82 @@ def door_pattern(style, W, H):
     return make
 
 
+def big_door_pattern(style, W, H):
+    """the entrances of big buildings (house.big_entrance), W x H m:
+    slide    automatic doors: two sliding leaves (1.0-1.3 m each) in the middle, fixed panes beside them, glass over them
+    double   two glazed leaves with long handles, glass over them from 2.35 m up
+    flats    a block of flats: a glazed door, a side pane with the letterboxes and bells, glass over them
+    portal   a church's double door: boards, iron bands
+    gate     a hall's sectional door: ribbed panels, one row of windows"""
+    def make(rng):
+        V, U = g._grid(WN)
+        x, y = U * W, V * H
+        F = 0.07
+        fine = g._noise(WN, rng, ((80, 1.0),))
+        frame = (x < F) | (x > W - F) | (y > H - F)
+        bar = np.zeros_like(frame)
+        dark = np.zeros_like(frame)
+        glass = np.zeros_like(frame)
+        plate = np.zeros_like(frame)
+        yt = 2.25 if H >= 2.55 else H                                  # the top light starts here
+        if style in ("slide", "double", "flats"):
+            if yt < H:
+                frame |= np.abs(y - yt - 0.05) < 0.07
+            if style == "slide":
+                lw = min(1.3, max(0.95, W * 0.27))                     # a leaf
+                for xx in (W / 2 - lw, W / 2, W / 2 + lw):
+                    frame |= (np.abs(x - xx) < 0.035) & (y < yt)
+                n = max(1, int(round((W / 2 - lw) / 1.2)))
+                for k in range(1, n):
+                    for sg in (-1, 1):
+                        frame |= np.abs(x - W / 2 - sg * (lw + (W / 2 - lw) * k / n)) < 0.03
+                bar = (np.abs(np.abs(x - W / 2) - 0.10) < 0.012) & (y > 0.75) & (y < 1.55)
+                dark = (np.abs(x - W / 2) < 0.12) & (np.abs(y - yt - 0.05) < 0.05)      # the sensor
+                plate = (np.abs(y - 1.15) < 0.03) & (np.abs(x - W / 2) < lw - 0.05) & ((x * 8).astype(int) % 2 == 0)   # stickers
+            elif style == "double":
+                frame |= (np.abs(x - W / 2) < 0.055) & (y < yt)
+                frame |= (y < 0.14)
+                bar = (np.abs(np.abs(x - W / 2) - 0.13) < 0.014) & (y > 0.65) & (y < 1.65)
+            else:
+                xd = 1.12                                              # the door, beside it the pane with letterboxes
+                frame |= (np.abs(x - xd) < 0.05) | ((y < 0.16) & (x < xd))
+                plate = (x > xd + 0.12) & (x < W - 0.14) & (y > 0.75) & (y < 1.55)
+                dark = plate & (((x * 3.2) % 1.0 < 0.05) | ((y * 7.0) % 1.0 < 0.10))
+                bar = (np.abs(x - (xd - 0.13)) < 0.014) & (y > 0.75) & (y < 1.55)
+            glass = ~frame & ~bar & ~plate & ~dark
+            h = 0.03 * frame + 0.012 * bar + 0.006 * plate + 0.0002 * fine
+        elif style == "portal":
+            boards = ((x * 6.5) % 1.0 < 0.06) & ~frame
+            seam = np.abs(x - W / 2) < 0.02
+            dark = (boards | seam) & ~frame
+            for yy in (0.18 * H, 0.52 * H, 0.86 * H):                  # iron bands
+                bar |= (np.abs(y - yy) < 0.045) & (np.abs(x - W / 2) > 0.10) & ~frame
+            bar |= np.hypot(np.abs(x - W / 2) - 0.14, y - 1.1) < 0.05
+            h = 0.02 * frame - 0.008 * dark + 0.01 * bar + 0.0004 * fine
+        else:                                                          # gate
+            ph = H / max(4, int(round(H / 0.6)))
+            dark = (y % ph) < 0.02
+            row = int(1.6 / ph)
+            glass = (y > row * ph + 0.12) & (y < (row + 1) * ph - 0.12) & (((x - 0.15) % 0.85) > 0.13) & (x > 0.2) & (x < W - 0.2)
+            rib = 0.5 + 0.5 * np.sin(y * 2 * np.pi / 0.12)
+            h = 0.002 * rib - 0.004 * dark + 0.02 * frame + 0.0002 * fine
+        streak = np.exp(-(((x / W - y / H * 0.5 - rng.uniform(-0.2, 0.6)) / 0.13) ** 2)) * 0.07
+        gl = 0.15 + 0.09 * np.clip(y / H, 0, 1) + streak + 0.05 * np.exp(-((y - 0.3) / 0.5) ** 2)
+
+        def alb(c, frame=frame, glass=glass, bar=bar, dark=dark, plate=plate, gl=gl, fine=fine):
+            c = np.asarray(c)
+            out = c[None, None, :] * (1 + 0.012 * fine)[..., None]
+            if style in ("portal", "gate"):
+                out[frame] *= 0.8
+            out[glass] = np.dstack([gl * 0.92, gl, gl * 1.10])[glass]
+            out[plate] = (0.82, 0.83, 0.84)
+            out[dark] = c * 0.45 if style in ("portal", "gate") else (0.10, 0.10, 0.11)
+            out[bar] = (0.13, 0.13, 0.14) if style == "portal" else (0.75, 0.76, 0.77)
+            return out
+        return alb, h, (W, H)
+    return make
+
+
 def klapp_pattern(rng):
     """a folding shutter leaf (louvres in a frame), 0..1 over the leaf"""
     W, H = 0.6, 1.4
@@ -188,7 +271,7 @@ def awning_pattern(style):
 
 
 def pv_pattern(rng):
-    """one solar module 1.0 x 1.7 m: 6 x 10 cells, thin silver lines, an aluminium frame"""
+    """one solar module (upright, 1 : 1.7): 6 x 10 cells, thin silver lines, an aluminium frame"""
     W, H = 1.0, 1.7
     V, U = g._grid(WN)
     x, y = U * W, V * H
@@ -337,8 +420,11 @@ def shopglass_pattern(W, H, mullions, transom, door=False):
         handle = np.zeros_like(frame)
         if door:
             frame |= (y < 0.16) | (np.abs(y - 1.0) < 0.03)
-            hx = W - 0.16 if rng.random() < 0.5 else 0.16
-            handle = (np.abs(x - hx) < 0.015) & (y > 0.75) & (y < 1.55)
+            if mullions >= 2:                                          # two leaves (or two sliding ones in the middle)
+                handle = (np.abs(np.abs(x - W / 2) - 0.12) < 0.015) & (y > 0.75) & (y < 1.55)
+            else:
+                hx = W - 0.16 if rng.random() < 0.5 else 0.16
+                handle = (np.abs(x - hx) < 0.015) & (y > 0.75) & (y < 1.55)
         glass = ~frame & ~handle
         fine = g._noise(WN, rng, ((60, 1.0),))
 
@@ -839,18 +925,34 @@ def entrance(B, ed, o, zg, sty, rng, mats):
     t0, t1, z0, z1, _ = o
     c = ed.P((t0 + t1) / 2, 0.0)
     wid = (t1 - t0) * ed.L + 0.8
-    ns = max(3, int(round((z0 - zg) / 0.17))) if z0 - zg >= 0.2 else 0   # 3 steps; 4-6 to a raised ground floor;
-    rise = (z0 - zg) / ns if ns else 0.0                               # none at street level (shops, offices)
+    up = z0 - zg
+    if STEPS_MAX is None:
+        ns = max(3, int(round(up / 0.17))) if up >= 0.2 else 0        # 3 steps; 4-6 to a raised ground floor;
+    else:                                                              # none at street level (shops, offices)
+        ns = min(STEPS_MAX, int(round(up / 0.17))) if up >= 0.06 else 0   # (2026-12-21) at most STEPS_MAX
+        if (ns and up / ns > 0.22) or (not ns and up > 0.22):          # a slope: as many as it takes
+            ns = int(math.ceil(up / 0.20))
+            STEP_COUNT["slope"] = STEP_COUNT.get("slope", 0) + 1
+    STEP_COUNT[ns] = STEP_COUNT.get(ns, 0) + 1
+    rise = up / ns if ns else 0.0
+    landing = 1.0 if STEPS_MAX is None else 0.6                        # (few steps: a small step, not a landing)
     step_m = mats["steps"]
     for k in range(ns):                                                # stacked; the top step is the landing
-        depth = 1.0 + 0.3 * (ns - 1 - k)
+        depth = landing + 0.3 * (ns - 1 - k)
         lo, hi = (zg - 0.1 if k == 0 else zg + rise * k), zg + rise * (k + 1)
         B.box(c + ed.nout * depth / 2 + Z * (lo + hi) / 2, ed.u * wid / 2, ed.nout * depth / 2, Z * (hi - lo) / 2,
               step_m, skip=((1, -1), (2, -1)))
-    if sty.get("handrail") and ns:
+    if sty.get("handrail") and ns and STEPS_MAX is None:               # (--steps 0-2: no handrails)
         stair_rail(B, ed, c, wid, ns, rise, zg, z0, sty["handrail"])
     kind = sty["canopy"]
     zc = z1 + 0.30
+    if kind == "portal":                                               # (2026-12-22) a big building: a deep flat roof, two
+        w2, out = wid / 2 + 0.5, 2.2                                   # columns in front when it is wide
+        B.box(c + ed.nout * (out / 2) + Z * (zc + 0.05), ed.u * w2, ed.nout * (out / 2), Z * 0.11, mats["alu_dark"], skip=((1, -1),))
+        if wid > 3.6:
+            for sg in (-1, 1):
+                p = c + ed.u * (w2 - 0.25) * sg + ed.nout * (out - 0.25)
+                B.tube(p + Z * (zg - 0.05), p + Z * (zc - 0.06), g.round_section(0.08, 8), mats["steel"])
     if kind == "flat":
         B.box(c + ed.nout * 0.55 + Z * zc, ed.u * (wid / 2 + 0.1), ed.nout * 0.55, Z * 0.04, mats["zinc"], skip=((1, -1),))
     elif kind == "slab":
@@ -881,9 +983,11 @@ def entrance(B, ed, o, zg, sty, rng, mats):
         for sg in (-1, 1):
             p = c + ed.u * (w2 - 0.12) * sg
             B.tube(p + Z * (zc - 0.45), p + ed.nout * (depth - 0.1) + Z * zc, g.rect_section(0.07, 0.07), mats["wood"])
+    if sty.get("door") in ("slide", "double", "portal", "gate"):       # (no house number lamp, no letterbox)
+        return
     lp = ed.P(t1, 0.0) + ed.u * 0.35 + ed.nout * 0.06 + Z * (z0 + 1.85)
     B.box(lp, ed.u * 0.07, ed.nout * 0.06, Z * 0.11, mats["lamp"], skip=((1, -1),))
-    if rng.random() < 0.7:                                             # letterbox on the other side
+    if rng.random() < 0.7 and sty.get("door") != "flats":              # letterbox on the other side
         lb = ed.P(t0, 0.0) - ed.u * 0.35 + ed.nout * 0.05 + Z * (z0 + 1.0)
         B.box(lb, ed.u * 0.19, ed.nout * 0.05, Z * 0.2, mats["steel" if rng.random() < 0.6 else "zinc"], skip=((1, -1),))
 
@@ -1047,40 +1151,82 @@ def interval_at(P, n, d, z):
     return S, T, t_line, [(xs[k], xs[k + 1]) for k in range(0, len(xs) - 1, 2)]
 
 
-def pv_array(B, P, n, d, mats, rng, rep, max_rows=3, max_cols=9):
-    """solar modules (portrait 1.0 x 1.7) in one block on a roof face, kept 0.45 m from its edges"""
-    zmin, zmax = float(P[:, 2].min()), float(P[:, 2].max())
+# (2026-12-22) a module on a house: 30 % smaller than before (1.0 x 1.7), and more of them: they fill the face
+PV_W, PV_H = 0.70, 1.19
+PV_GAP = 0.02
+
+
+def pv_array(B, P, n, d, mats, rng, rep, holes=(), fill=None):
+    """solar modules (PV_W x PV_H, upright) on a roof face, kept 0.35 m from its edges: as many rows as fit (fill: the
+    share of the face's usable width and height they take, else drawn: mostly nearly all of it), left out where a roof
+    window, a dormer or the chimney is (holes: (s0, s1, t0, t1) along / up the slope) - so they run round it.
+    Modules side by side are one quad (the texture repeats) -> number of modules"""
     S, T, h = roof_frame(P, n)
-    tan_a = math.sqrt(max(1 - n[2] ** 2, 1e-9)) / n[2]
-    rise = 1.75 / math.sqrt(1 + tan_a ** 2) * tan_a                    # height gained per module row
-    z_lo = zmin + 0.5 * tan_a / math.sqrt(1 + tan_a ** 2) + 0.35
-    rows = min(max_rows, int((zmax - 0.55 - z_lo) / max(rise, 1e-3)))
+    s_, t_ = P @ S, P @ T
+    t0, t1 = float(t_.min()) + 0.40, float(t_.max()) - 0.40
+    pw, ph = PV_W + PV_GAP, PV_H + PV_GAP
+    fill = float(rng.choice([1.0, 1.0, 1.0, 0.85])) if fill is None else fill
+    rows = int((t1 - t0) / ph)
     if rows < 1:
-        return False
-    z_hi = z_lo + rows * rise
-    _, _, tl0, iv0 = interval_at(P, n, d, z_lo)
-    _, _, tl1, iv1 = interval_at(P, n, d, z_hi)
-    if not iv0 or not iv1:
-        return False
-    a0, b0 = max(iv0, key=lambda v: v[1] - v[0])
-    a1, b1 = max(iv1, key=lambda v: v[1] - v[0])
-    s0, s1 = max(a0, a1) + 0.45, min(b0, b1) - 0.45
-    cols = min(max_cols, int((s1 - s0) / 1.02))
-    if cols * rows < 4:
-        return False
+        return 0
+    use = max(1, int(round(rows * fill)))
+    t0 += (t1 - t0 - rows * ph) * 0.5 + (rows - use) * ph * float(rng.choice([0.5, 1.0]))   # (upper part of the roof)
+    s_lo, s_hi = float(s_.min()), float(s_.max())
+    cols = min(int((s_hi - s_lo - 0.7) / pw), 24)                      # (17 m: a whole house's roof, not a 60 m wing)
     if cols < 2:
-        return False
-    sm = (s0 + s1) / 2 + rng.uniform(-0.2, 0.2) * max(0.0, (s1 - s0) - cols * 1.02)
-    W = cols * 1.02
-    corner = lambda s, t: S * s + T * t + n * (d + 0.12)                # noqa: E731
-    ta, tb = tl0, tl0 + rows * 1.75
-    q = [corner(sm - W / 2, ta), corner(sm + W / 2, ta), corner(sm + W / 2, tb), corner(sm - W / 2, tb)]
-    B.face(q, mats["pv"], want=n, uv=[(0, 0), (cols, 0), (cols, rows), (0, rows)])
-    for i in range(4):
-        j = (i + 1) % 4
-        B.face([q[i], q[j], q[j] - n * 0.06, q[i] - n * 0.06], mats["alu_dark"], want=(q[i] + q[j]) / 2 - sum(q) / 4)
-    rep["pv_modules"] = rep.get("pv_modules", 0) + cols * rows
-    return True
+        return 0
+    s0 = (s_lo + s_hi) / 2 - cols * pw / 2
+    skip = int(round(cols * (1 - fill) / 2)) if fill < 1 else 0
+    ok = np.zeros((use, cols), bool)
+    for r in range(use):
+        ta, tb = t0 + r * ph, t0 + (r + 1) * ph
+        iv = []
+        for t in (ta, tb):                                             # the face's width at both ends of the row
+            z = T[2] * t + n[2] * d
+            q = interval_at(P, n, d, z)[3]
+            if not q:
+                iv = None
+                break
+            iv.append(max(q, key=lambda v: v[1] - v[0]))
+        if iv is None:
+            continue
+        a, b = max(iv[0][0], iv[1][0]) + 0.35, min(iv[0][1], iv[1][1]) - 0.35
+        for c in range(skip, cols - skip):
+            x0, x1 = s0 + c * pw, s0 + (c + 1) * pw
+            ok[r, c] = x0 >= a and x1 <= b and not any(x0 < q[1] + 0.10 and x1 > q[0] - 0.10 and ta < q[3] + 0.10 and
+                                                        tb > q[2] - 0.10 for q in holes)
+    if ok.sum() < 6:
+        return 0
+    corner = lambda s, t: S * s + T * t + n * (d + 0.10)                # noqa: E731
+    left = ok.copy()
+    for r in range(use):                                               # rectangles: a run in a row, down as many rows as
+        c = 0                                                          # have the same run
+        while c < cols:
+            if not left[r, c]:
+                c += 1
+                continue
+            e = c
+            while e + 1 < cols and left[r, e + 1]:
+                e += 1
+            r2 = r
+            while r2 + 1 < use and left[r2 + 1, c:e + 1].all() and not (c and left[r2 + 1, c - 1]) and \
+                    not (e + 1 < cols and left[r2 + 1, e + 1]):
+                r2 += 1
+            left[r:r2 + 1, c:e + 1] = False
+            nc, nr = e - c + 1, r2 - r + 1
+            sa, sb, ta, tb = s0 + c * pw, s0 + (e + 1) * pw, t0 + r * ph, t0 + (r2 + 1) * ph
+            q = [corner(sa, ta), corner(sb, ta), corner(sb, tb), corner(sa, tb)]
+            B.face(q, mats["pv"], want=n, uv=[(0, 0), (nc, 0), (nc, nr), (0, nr)])
+            mid = sum(q) / 4
+            for i in range(4):
+                j = (i + 1) % 4
+                B.face([q[i], q[j], q[j] - n * 0.06, q[i] - n * 0.06], mats["alu_dark"], want=(q[i] + q[j]) / 2 - mid)
+            c = e + 1
+    k = int(ok.sum())
+    rep["pv_modules"] = rep.get("pv_modules", 0) + k
+    rep["pv_m2"] = rep.get("pv_m2", 0) + int(round(k * PV_W * PV_H))
+    rep["pv_roofs"] = rep.get("pv_roofs", 0) + 1
+    return k
 
 
 def dormer(B, P, n, d, s_c, width, z_floor, kind, mats, win_kind_, frame_c, rep, roof_mat, wall_mat, fascia_mat):

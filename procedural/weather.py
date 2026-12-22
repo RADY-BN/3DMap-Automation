@@ -34,8 +34,11 @@ MATERIAL = {"plaster_smooth": (1.0, 0.8, 0.9, 1.0, 1.0, 1.0), "plaster": (0.85, 
             "plaster_rough": (0.65, 1.25, 1.15, 0.9, 1.1, 1.15), "brick": (0.35, 0.6, 0.7, 0.45, 0.85, 0.7),
             "siding": (0.5, 0.8, 0.8, 1.5, 0.9, 1.1), "stone": (0.6, 1.15, 1.0, 0.5, 1.0, 1.25)}
 SILL = {"alu": 0.6, "brick": 1.0}                                      # alu sills (drip edge): fewer streaks
-STREAK = 0.55                                                          # streaks under windows overall
-P_HEAVY, HEAVY_YEARS = 0.10, (18, 40)    # neglected houses: the strong streaks of the first version, not done up
+STREAK = 0.45                                                          # streaks under windows overall
+# (2026-12-22) the colours are measured on the 3D model now - they already have the even part of the dirt and the fading in
+# them: only a little of it on top (a white house stays white), the marks (splash at the ground, streaks) stay
+FILM, PATCH, FADED = 0.25, 0.35, 0.40
+P_HEAVY, HEAVY_YEARS = 0.05, (18, 40)    # neglected houses: the strong streaks of the first version, not done up
 CLEAN = (1.0, 1.0)                                                     # an always-clean pixel (atlas corner)
 WEATHER_KINDS = ("plaster", "plaster_rough", "plaster_smooth", "brick", "stone", "tiles", "tiles_pan", "slate", "siding",
                  "concrete", "plinth", "gravel", "bitumen", "sill", "ridge", "cap", "steps", "bigfacade")
@@ -63,7 +66,7 @@ def profile(era, wall_kind, sill_kind, rng, heavy=False):
     char = float(np.clip(rng.lognormal(0.0, 0.35), 0.5, 1.6))
     return {"years": round(y, 1), "roof_years": round(yr, 1), "age": float(np.clip(y / YEARS_FULL, 0.03, 1.4)),
             "roof_age": float(np.clip(yr / YEARS_FULL, 0.05, 1.4)),
-            "streak": m[0] * SILL.get(sill_kind, 0.8) * char, "patch": m[1], "film": m[2], "fade": m[3],
+            "streak": m[0] * SILL.get(sill_kind, 0.8) * char, "patch": m[1] * PATCH, "film": m[2] * FILM, "fade": m[3] * FADED,
             "ground": m[4], "moss": m[5], "heavy": bool(heavy)}
 
 
@@ -354,8 +357,8 @@ class RoofChart:
         X, Y, Z = W[..., 0], W[..., 1], W[..., 2]
         up = T - self.t_eave                                           # metres up from the eaves
         if self.flat:
-            dirt = np.clip(age * (0.25 + 0.5 * fbm(X, Y, Z, 2.0, seed + 11)), 0, 1)
-            fade = np.clip(age * 0.4 * fbm(X, Y, Z, 4.0, seed + 12), 0, 1)
+            dirt = np.clip(age * (0.05 + 0.6 * np.clip(fbm(X, Y, Z, 2.0, seed + 11) - 0.35, 0, 1)), 0, 1)
+            fade = np.clip(age * 0.4 * FADED * fbm(X, Y, Z, 4.0, seed + 12), 0, 1)
             moss = np.clip(age * np.clip((fbm(X, Y, Z, 1.2, seed + 13) - 0.55) * 3, 0, 1), 0, 1)
             return np.stack([dirt, fade, moss], -1)
         nh = self.n[:2] / max(np.linalg.norm(self.n[:2]), 1e-9)
@@ -365,13 +368,13 @@ class RoofChart:
         streaks = np.clip((st - 0.45) * 2.5, 0, 1) * (0.4 + 0.6 * np.exp(-up / 3.0))
         patch = np.clip((fbm(X, Y, Z, 2.5, seed + 15, octaves=2) - 0.5) * 2.0, 0, 1) * 0.35
         eave = 0.3 * np.exp(-up / 0.8)
-        dirt = np.clip(age * (0.12 + 0.55 * streaks + patch + eave), 0, 1)
+        dirt = np.clip(age * (0.03 + 0.40 * streaks + 0.6 * patch + 0.8 * eave), 0, 1)
         # moss and lichen: north slopes, near the eaves, in patches; lichen dots everywhere
         mp = np.clip((fbm(X, Y, Z, 1.4, seed + 16) - (0.62 - 0.22 * north)) * 3.5, 0, 1)
         dots = np.clip((fbm(X, Y, Z, 0.18, seed + 17, octaves=2) - 0.72) * 5, 0, 1) * 0.5
         moss = np.clip(age * ((0.35 + 0.65 * north) * mp * (0.5 + 0.5 * np.exp(-up / 2.5)) + dots), 0, 1)
         sun = 1.0 - north
-        fade = np.clip(age * (0.2 + 0.5 * sun) * (0.4 + fbm(X, Y, Z, 5.0, seed + 18, octaves=2)), 0, 1)
+        fade = np.clip(age * FADED * (0.2 + 0.5 * sun) * (0.4 + fbm(X, Y, Z, 5.0, seed + 18, octaves=2)), 0, 1)
         return np.stack([dirt, fade, moss], -1)
 
 

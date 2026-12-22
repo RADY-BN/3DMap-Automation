@@ -179,7 +179,9 @@ def colour_dist(n, colour):
     c = np.asarray(colour, float)
     dl = (lum(c[None])[0] - lum(m[None])[0]) * 2.0                     # lightness counts most, then the hue
     ch = (c / max(c.sum(), 1e-3)) - (m / max(m.sum(), 1e-3))
-    return dl * dl + 4.0 * float(ch @ ch)
+    grey = float(np.ptp(c)) < 0.075
+    odd = n.startswith("Roofing") and grey != (float(np.ptp(m)) < 0.075)      # (2026-12-22) grey tiles from the grey photo, red
+    return dl * dl + 4.0 * float(ch @ ch) + (10.0 if odd else 0.0)            # ones from a red one: else a tint is left
 
 
 def ranked(kind, colour):
@@ -343,7 +345,7 @@ def shared_material(kind, colour, make_image):
         nt.links.new(div.outputs["Vector"], lo.inputs[0])
         hi = nt.nodes.new("ShaderNodeVectorMath")
         hi.operation = "MINIMUM"
-        hi.inputs[1].default_value = (2.6 ** 2.2,) * 3
+        hi.inputs[1].default_value = (4.0 ** 2.2,) * 3
         hi.location = (-500, 650)
         nt.links.new(lo.outputs["Vector"], hi.inputs[0])
         mul = nt.nodes.new("ShaderNodeMix")

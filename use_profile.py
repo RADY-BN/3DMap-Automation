@@ -89,6 +89,11 @@ ALKIS_PUBLIC = ("Schule", "Krankenhaus", "Gericht", "Verwaltungsgebäude", "Bibl
                 "Sport-, Turnhalle", "Veranstaltungsgebäude", "Gemeindehaus", "Polizei", "Feuerwehr")
 
 
+# OSM office=... of clubs, authorities, churches: rooms behind plain windows, no shop front
+OFFICE_PUBLIC = {"ngo", "government", "religion", "association", "charity", "foundation", "educational_institution",
+                 "political_party", "diplomatic", "research"}
+
+
 def log(*a):
     print(*a, flush=True)
 
@@ -378,6 +383,12 @@ def profile(f, pois_in, alk, parts, passages, street, dense):
             any(s in alk_f for s in ALKIS_PUBLIC):
         kind = "public"
         why.append(f"public: {alk_f or b or fn}")
+    elif t.get("office") in OFFICE_PUBLIC and not t.get("shop"):       # (2026-12-22: OSM's own tag first)
+        kind = "public"
+        why.append(f"OSM office={t.get('office')}: no shop")
+    elif t.get("office") and not t.get("shop") and shopish == 0:
+        kind = "office"
+        why.append(f"OSM office={t.get('office')}")
     elif t.get("shop") in BIG_SHOPS or b == "supermarket" or (c["big"] and area >= 400) or \
             (b in RETAIL_BUILDING and area >= 2000):
         kind = "department_store"

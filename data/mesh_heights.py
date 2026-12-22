@@ -95,7 +95,7 @@ class MeshTop:
         """cells whose centre lies inside the ring (UTM [(E, N), ...]) at least `inset` m from its edge
         -> (E (k,), N (k,), z (k,)) with NaN where the mesh has nothing"""
         R = np.asarray(ring, float)[:, :2]
-        if len(R) > 1 and np.allclose(R[0], R[-1]):
+        if len(R) > 1 and np.allclose(R[0], R[-1], rtol=0, atol=1e-6):
             R = R[:-1]
         lo, hi = R.min(0), R.max(0)
         xs = np.arange(np.floor(lo[0]) + 0.5, hi[0], 1.0)

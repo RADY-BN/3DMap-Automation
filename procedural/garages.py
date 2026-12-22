@@ -88,7 +88,7 @@ class Roof:
         self.p = []
         for poly in polys:
             P = np.asarray(poly, float)
-            if len(P) >= 3 and np.allclose(P[0], P[-1]):
+            if len(P) >= 3 and np.allclose(P[0], P[-1], rtol=0, atol=1e-6):
                 P = P[:-1]
             if len(P) < 3:
                 continue
@@ -742,6 +742,7 @@ class Builder:
         # into the real (shared) material slot and writes the colour into the tint attribute
         self.mats, self.slot, self.mi = [], {}, {}      # real materials (slots) / slot by name / key -> virtual
         self.vreal, self.vcol, self.uvk, self.uvx = [], [], [], []
+        self.cc = None                          # colours of their own at every corner (corner_colours)
         self.kind_map = {}                      # e.g. {"brick": "brick.Bricks082A"}: the house's own brick / stone
 
     def _slot(self, m):
@@ -776,6 +777,15 @@ class Builder:
             self.uvx.append(uvx)
         return self.mi[key]
 
+    def corner_colours(self, f, cols):
+        """a face whose corners each have their own colour (sRGB, in the order of its loops), blended over the face - in
+        the tint attribute, instead of the material's one colour (a flat roof's patches)"""
+        if self.cc is None:
+            self.cc = self.bm.loops.layers.float_color.new("corner_colours")
+            self.uv = self.bm.loops.layers.uv["UVMap"]
+        for lp, c in zip(f.loops, cols):
+            lp[self.cc] = (*lin(c), 2.0)                               # (2: set - an untouched corner is white with 1)
+
     def to_mesh(self, me):
         """the mesh: virtual indices -> real material slots, the colours into the tint attribute (per face corner,
         stored as 8-bit sRGB - .color takes linear values; white where a material does not use it)"""
@@ -794,6 +804,12 @@ class Builder:
             per_loop = np.empty((len(me.loops), 4), np.float32)
             order = np.argsort(ls)
             per_loop[:] = np.repeat(cols[vi[order]], lt[order], axis=0)
+            if self.cc is not None:
+                own = np.empty((len(me.loops), 4), np.float32)
+                me.attributes["corner_colours"].data.foreach_get("color", own.ravel())
+                set_ = own[:, 3] > 1.5
+                per_loop[set_, :3] = own[set_, :3]
+                me.attributes.remove(me.attributes["corner_colours"])
             attr = me.color_attributes.new(TINT, 'BYTE_COLOR', 'CORNER')  # (8-bit sRGB: 4 bytes a corner, not 16)
             attr.data.foreach_set("color", per_loop.ravel())
             me.color_attributes.active_color = attr
@@ -1080,9 +1096,43 @@ def fill(B, P, mat, want=Z):
     return cnt
 
 
-def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat, parapet=None, inner_mat=None):
+def fill_colours(B, P, mat, colour_at, size=4.0):
+    """fill() for a level roof with points every size m in it, each corner coloured by colour_at(x, y) -> sRGB: the
+    patches a real flat roof has (membranes, gravel, moss, repairs) for ~2 triangles per size x size m
+    -> number of triangles"""
+    from mathutils import Vector
+    from mathutils.geometry import delaunay_2d_cdt
+    P = np.asarray(P, float)
+    n = len(P)
+    k = max(range(n), key=lambda i: float(np.hypot(*(P[(i + 1) % n] - P[i])[:2])))
+    u = unit((P[(k + 1) % n] - P[k])[:2])
+    v = np.array([-u[1], u[0]])
+    A, Bv = P[:, :2] @ u, P[:, :2] @ v
+    pts = [Vector((float(x), float(y))) for x, y in P[:, :2]]
+    for a in np.arange(A.min() + size / 2, A.max(), size):
+        for b in np.arange(Bv.min() + size / 2, Bv.max(), size):
+            q = u * a + v * b
+            if inside(q[0], q[1], P[:, :2]) and edge_dist(q[0], q[1], P[:, :2]) > 0.3 * size:
+                pts.append(Vector((float(q[0]), float(q[1]))))
+    vo, _, fo, _, _, _ = delaunay_2d_cdt(pts, [(i, (i + 1) % n) for i in range(n)], [list(range(n))], 1, 1e-5)
+    z = float(np.median(P[:, 2]))
+    col = [colour_at(p.x, p.y) for p in vo]
+    at = {(round(p.x, 3), round(p.y, 3)): c for p, c in zip(vo, col)}
+    cnt = 0
+    for F in fo:
+        if len(F) < 3:
+            continue
+        f = B.face([(vo[i].x, vo[i].y, z) for i in F], mat, want=Z)
+        if f is not None:
+            f.normal_update()
+            B.corner_colours(f, [at.get((round(lp.vert.co.x, 3), round(lp.vert.co.y, 3)), col[F[0]]) for lp in f.loops])
+            cnt += 1
+    return cnt
+
+
+def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat, parapet=None, inner_mat=None, colour_at=None, size=4.0):
     """parapet with a metal cap and the roof 12 cm (parapet) lower inside it; inner_mat: the parapet's inside
-    (default: the roof's)"""
+    (default: the roof's); colour_at(x, y): the roof's colour from place to place (fill_colours)"""
     PARAPET_ = PARAPET if parapet is None else parapet
     n = len(Q)
     O = offset_ring(Q, [0.0 if shared[i] else CAP_OUT for i in range(n)])
@@ -1097,7 +1147,14 @@ def build_flat_roof(B, Q, zt, shared, roof_mat, cap_mat, parapet=None, inner_mat
                    cap_mat, want=ed.nout)
         B.face([at(I[i], zt[i]), at(I[j], zt[j]), at(I[j], zt[j] - PARAPET_), at(I[i], zt[i] - PARAPET_)],
                roof_mat if inner_mat is None else inner_mat, want=-ed.nout)
-    fill(B, [at(Q[i], zt[i] - PARAPET_) for i in range(n)], roof_mat)  # the roof surface: on the wall ring (its
+    ring_ = [at(Q[i], zt[i] - PARAPET_) for i in range(n)]
+    if colour_at is not None and np.ptp(np.asarray(zt, float)) < 0.05:
+        try:
+            if fill_colours(B, ring_, roof_mat, colour_at, size):
+                return
+        except (ValueError, RuntimeError):
+            pass
+    fill(B, ring_, roof_mat)                                           # the roof surface: on the wall ring (its
     #                                                                     edge hides under the cap; the inner ring
     #                                                                     crosses itself where an edge is shorter
     #                                                                     than the cap)
